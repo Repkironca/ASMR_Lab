@@ -1,0 +1,6 @@
+*.sh text eol=lf
+*.py text
+*.html text
+*.yaml text
+*.yml text
+*.md text

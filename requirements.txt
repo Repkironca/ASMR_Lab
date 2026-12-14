@@ -1,0 +1,9 @@
+telethon>=1.36.0
+soundfile>=0.12.1
+numpy>=1.26.0
+scipy>=1.13.0
+pyyaml>=6.0.1
+python-dotenv>=1.0.1
+rich>=13.7.0
+imageio-ffmpeg>=0.5.1
+py7zr>=0.22.0

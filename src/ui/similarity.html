@@ -1,0 +1,798 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ASMR_Lab — 音訊滑窗抄襲與相似度檢驗器</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0e14;
+      --surface: #121722;
+      --surface-2: #181f2e;
+      --border: #273145;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #3fe0b5;
+      --accent-dim: rgba(63, 224, 181, 0.14);
+      --warn: #f7b731;
+      --warn-dim: rgba(247, 183, 49, 0.16);
+      --danger: #ff5c7a;
+      --danger-dim: rgba(255, 92, 122, 0.16);
+      --radius: 12px;
+      --mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+      --sans: "Segoe UI", "Microsoft JhengHei UI", system-ui, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .container {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 24px 20px 64px;
+      display: grid;
+      gap: 20px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 12px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 16px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.45rem;
+      letter-spacing: 0.02em;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .badge {
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 3px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--accent);
+    }
+    .subtitle {
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+    }
+    .card h2 {
+      margin: 0 0 14px;
+      font-size: 1.02rem;
+      font-weight: 600;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+      gap: 16px;
+    }
+    .field { display: grid; gap: 6px; margin-bottom: 12px; }
+    label { font-size: 0.85rem; color: var(--muted); font-weight: 500; }
+    input[type="text"], input[type="number"], textarea, select {
+      width: 100%;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-family: var(--mono);
+      font-size: 0.86rem;
+    }
+    textarea { min-height: 92px; resize: vertical; line-height: 1.45; }
+    input:focus, textarea:focus, select:focus, button:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 8px 14px;
+      font-size: 0.86rem;
+      font-weight: 600;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    button:hover:not(:disabled) { border-color: var(--accent); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.primary {
+      background: var(--accent);
+      color: #061310;
+      border-color: var(--accent);
+    }
+    button.primary:hover:not(:disabled) { filter: brightness(1.07); }
+    button.chip {
+      padding: 5px 10px;
+      font-size: 0.78rem;
+      font-weight: 500;
+      color: var(--muted);
+    }
+    button.chip:hover { color: var(--text); }
+    .params-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px;
+      margin-top: 8px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+    .slider-wrap { display: grid; gap: 6px; }
+    input[type="range"] { width: 100%; accent-color: var(--accent); }
+    .mono-stat {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 0.84rem;
+      color: var(--accent);
+    }
+    .progress-bar {
+      width: 100%;
+      height: 8px;
+      background: var(--surface-2);
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      margin-top: 10px;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 0.2s ease;
+    }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px;
+    }
+    .kpi {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .kpi .k-label { font-size: 0.8rem; color: var(--muted); }
+    .kpi .k-val {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 1.65rem;
+      font-weight: 700;
+      margin-top: 4px;
+    }
+    .kpi .k-sub { font-size: 0.78rem; color: var(--muted); margin-top: 2px; }
+    .verdict-pill {
+      display: inline-block;
+      padding: 4px 12px;
+      border-radius: 999px;
+      font-size: 0.82rem;
+      font-weight: 700;
+      font-family: var(--mono);
+    }
+    .v-safe { background: var(--accent-dim); color: var(--accent); border: 1px solid var(--accent); }
+    .v-warn { background: var(--warn-dim); color: var(--warn); border: 1px solid var(--warn); }
+    .v-danger { background: var(--danger-dim); color: var(--danger); border: 1px solid var(--danger); }
+
+    canvas#timelineCanvas {
+      width: 100%;
+      height: 150px;
+      display: block;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.85rem;
+      font-variant-numeric: tabular-nums;
+    }
+    th, td {
+      text-align: left;
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    th { color: var(--muted); font-weight: 600; font-size: 0.78rem; }
+    td.num, th.num { text-align: right; font-family: var(--mono); }
+    .player-bar {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+      padding: 12px;
+      border-radius: 8px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+    audio { width: 100%; height: 34px; }
+    dialog {
+      width: min(760px, 94vw);
+      max-height: 82vh;
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 0;
+    }
+    dialog::backdrop { background: rgba(5, 8, 13, 0.75); }
+    .dlg-head {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .dlg-body { padding: 14px 18px; max-height: 56vh; overflow-y: auto; }
+    .dlg-list { display: grid; gap: 4px; }
+    .dlg-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 7px 10px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: var(--surface-2);
+      font-family: var(--mono);
+      font-size: 0.82rem;
+    }
+    .dlg-item:hover { border-color: var(--accent); }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>
+          ASMR_Lab 音訊抄襲與滑窗指紋檢驗器
+          <span class="badge">Spectral Bit-Hash + 2D Mel-NCC</span>
+        </h1>
+        <p class="subtitle">雙引擎感知指紋（抗 Gain 增益 / 抗母帶 EQ / 抗左右耳翻轉），支援任意比例滑窗檢測與 A/B 即時切片試聽</p>
+      </div>
+      <button id="btnExport" type="button" disabled>匯出 JSON 報告</button>
+    </header>
+
+    <section class="card">
+      <h2>設定檢驗目標與參考資料庫</h2>
+      <div class="grid-2">
+        <div>
+          <div class="field">
+            <label for="targetInput">待檢驗目標音檔 (Target File)</label>
+            <div class="row">
+              <input id="targetInput" type="text" placeholder="例如 data/neural_demos/asmr_10min_master.flac" />
+              <button id="btnBrowseTarget" type="button">瀏覽檔案</button>
+            </div>
+          </div>
+          <div class="row" id="targetPresets"></div>
+        </div>
+        <div>
+          <div class="field">
+            <label for="refsInput">參考 Training Data 檔案或資料夾（每行一個路徑）</label>
+            <div class="row" style="align-items: stretch;">
+              <textarea id="refsInput" placeholder="例如 data/audio"></textarea>
+            </div>
+            <div class="row" style="margin-top: 4px;">
+              <button id="btnBrowseRefFile" type="button">加入檔案</button>
+              <button id="btnBrowseRefDir" type="button">加入資料夾</button>
+              <span id="refPresetRow" class="row"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="params-grid">
+        <div class="slider-wrap">
+          <label for="winPctRange">
+            滑窗比例 (% 佔目標總時長)：<span class="mono-stat" id="winPctReadout">2.0%</span>
+          </label>
+          <div class="row">
+            <input id="winPctRange" type="range" min="0.5" max="50" step="0.5" value="2.0" />
+            <input id="winPctNum" type="number" min="0.2" max="100" step="0.5" value="2.0" style="width: 90px;" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="hopRatioSelect">滑窗重疊率 (Step Overlap)</label>
+          <select id="hopRatioSelect">
+            <option value="0.5" selected>50% 重疊（標準建議）</option>
+            <option value="0.25">75% 重疊（高解析慢掃）</option>
+            <option value="1.0">0% 重疊（極速粗掃）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="hashThrInput">抄襲疑慮 Hash 門檻 (%)</label>
+          <input id="hashThrInput" type="number" min="15" max="95" step="5" value="45" />
+        </div>
+        <div class="field">
+          <label for="melThrInput">抄襲疑慮 Mel 結構門檻 (%)</label>
+          <input id="melThrInput" type="number" min="25" max="99" step="5" value="65" />
+        </div>
+      </div>
+
+      <div class="row" style="margin-top: 14px; justify-content: space-between;">
+        <div class="row">
+          <button id="btnRun" class="primary" type="button">開始滑窗比對分析</button>
+          <span id="statusText" style="color: var(--muted); font-size: 0.86rem;">就緒</span>
+        </div>
+        <span id="winSecHint" class="mono-stat"></span>
+      </div>
+      <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
+    </section>
+
+    <section id="resultsSection" class="hidden" style="display: grid; gap: 20px;">
+      <div class="card">
+        <h2>
+          <span>檢驗總結</span>
+          <span id="verdictPill" class="verdict-pill v-safe">SAFE_ORIGINAL</span>
+        </h2>
+        <div class="kpis">
+          <div class="kpi">
+            <div class="k-label">綜合相似度 (Overall)</div>
+            <div class="k-val" id="kpiOverall">0.00%</div>
+            <div class="k-sub" id="kpiOverallSub">-</div>
+          </div>
+          <div class="kpi">
+            <div class="k-label">單窗最高 Hash 相似</div>
+            <div class="k-val" id="kpiPeakHash">0.00%</div>
+            <div class="k-sub" id="kpiPeakBit">位元一致 -</div>
+          </div>
+          <div class="kpi">
+            <div class="k-label">單窗最高 2D Mel 結構相關</div>
+            <div class="k-val" id="kpiPeakMel">0.00%</div>
+            <div class="k-sub" id="kpiFrameHit">26/32b 命中 -</div>
+          </div>
+          <div class="kpi">
+            <div class="k-label">超標疑慮片段覆蓋率</div>
+            <div class="k-val" id="kpiFlaggedCov">0.00%</div>
+            <div class="k-sub" id="kpiMeta">-</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>
+          <span>時間軸相似度熱力圖（點擊任意長條可即時跳聽 A/B 片段）</span>
+          <span id="hoverReadout" class="mono-stat">滑鼠移至圖表查看時間點</span>
+        </h2>
+        <canvas id="timelineCanvas"></canvas>
+        <div class="player-bar">
+          <div>
+            <label id="lblPlayTarget">目標片段試聽</label>
+            <audio id="audioTarget" controls preload="none"></audio>
+          </div>
+          <div>
+            <label id="lblPlayRef">對應 Training Data 片段試聽</label>
+            <audio id="audioRef" controls preload="none"></audio>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>最相似滑窗時段排行 (Top 15)</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>目標時段</th>
+                <th>最佳匹配參考檔</th>
+                <th>參考檔時段</th>
+                <th class="num">Hash 相似%</th>
+                <th class="num">位元一致%</th>
+                <th class="num">幀命中%</th>
+                <th class="num">Mel 結構%</th>
+                <th>狀態</th>
+                <th>試聽對照</th>
+              </tr>
+            </thead>
+            <tbody id="topMatchesBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>各參考來源最高相似統計</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>參考檔名</th>
+                <th class="num">總長(s)</th>
+                <th class="num">最高 Hash%</th>
+                <th class="num">平均 Hash%</th>
+                <th class="num">最高 Mel%</th>
+                <th class="num">超標窗數</th>
+                <th>峰值出現位置</th>
+              </tr>
+            </thead>
+            <tbody id="perRefBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <dialog id="browseDialog">
+    <div class="dlg-head">
+      <strong id="dlgTitle">選擇檔案或資料夾</strong>
+      <div class="row">
+        <button id="btnSelectCurrentDir" type="button" class="primary hidden">選擇此資料夾</button>
+        <button id="btnCloseDialog" type="button">關閉</button>
+      </div>
+    </div>
+    <div class="dlg-body">
+      <div class="row" style="margin-bottom: 10px;">
+        <button id="btnDirUp" type="button">上一層</button>
+        <input id="dlgCurDir" type="text" readonly style="flex: 1;" />
+      </div>
+      <div id="dlgList" class="dlg-list"></div>
+    </div>
+  </dialog>
+
+  <script>
+    const el = (id) => document.getElementById(id);
+    const fmtTime = (s) => {
+      const n = Math.max(0, Math.round(Number(s) || 0));
+      return `${String(Math.floor(n / 60)).padStart(2, "0")}:${String(n % 60).padStart(2, "0")}`;
+    };
+
+    let lastResult = null;
+    let pollTimer = null;
+    let browseMode = "target"; // "target" | "refFile" | "refDir"
+    let currentTargetDur = 0;
+    const presetDurations = new Map();
+
+    function syncWinPct(val) {
+      const v = Math.max(0.2, Math.min(100, Number(val) || 2.0));
+      el("winPctRange").value = String(Math.min(50, Math.max(0.5, v)));
+      el("winPctNum").value = String(v);
+      el("winPctReadout").textContent = `${v.toFixed(1)}%`;
+      const dur = presetDurations.get(el("targetInput").value.trim()) || currentTargetDur;
+      el("winSecHint").textContent = dur > 0 ? `換算視窗約 ${(dur * v / 100).toFixed(1)} 秒` : "";
+    }
+
+    el("winPctRange").addEventListener("input", (e) => syncWinPct(e.target.value));
+    el("winPctNum").addEventListener("input", (e) => syncWinPct(e.target.value));
+    el("targetInput").addEventListener("input", () => syncWinPct(el("winPctNum").value));
+
+    async function loadPresets() {
+      const resp = await fetch("/api/presets");
+      const data = await resp.json();
+      const tWrap = el("targetPresets");
+      tWrap.replaceChildren();
+      (data.targets || []).forEach((item, idx) => {
+        presetDurations.set(item.path, item.duration_sec);
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "chip";
+        b.textContent = `${item.label} (${fmtTime(item.duration_sec)})`;
+        b.addEventListener("click", () => {
+          el("targetInput").value = item.path;
+          currentTargetDur = item.duration_sec;
+          syncWinPct(el("winPctNum").value);
+        });
+        tWrap.appendChild(b);
+        if (idx === 0 && !el("targetInput").value) {
+          el("targetInput").value = item.path;
+          currentTargetDur = item.duration_sec;
+        }
+      });
+
+      const rWrap = el("refPresetRow");
+      rWrap.replaceChildren();
+      (data.ref_dirs || []).forEach((item, idx) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "chip";
+        b.textContent = `+ ${item.label} (${item.count} 檔)`;
+        b.addEventListener("click", () => {
+          const lines = el("refsInput").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+          if (!lines.includes(item.path)) {
+            lines.push(item.path);
+            el("refsInput").value = lines.join("\n");
+          }
+        });
+        rWrap.appendChild(b);
+        if (idx === 0 && !el("refsInput").value) {
+          el("refsInput").value = item.path;
+        }
+      });
+      syncWinPct(el("winPctNum").value);
+    }
+
+    // File browser modal
+    const dlg = el("browseDialog");
+    dlg.addEventListener("click", (e) => {
+      if (e.target === dlg) dlg.close();
+    });
+    el("btnCloseDialog").addEventListener("click", () => dlg.close());
+
+    async function openBrowser(mode, startDir = "") {
+      browseMode = mode;
+      el("dlgTitle").textContent = mode === "target" ? "選擇目標音檔" : (mode === "refDir" ? "選擇參考資料夾" : "選擇參考音檔");
+      el("btnSelectCurrentDir").classList.toggle("hidden", mode !== "refDir");
+      await loadBrowseDir(startDir);
+      dlg.showModal();
+    }
+
+    async function loadBrowseDir(dirPath) {
+      const q = dirPath ? `?dir=${encodeURIComponent(dirPath)}` : "";
+      const resp = await fetch(`/api/browse${q}`);
+      const data = await resp.json();
+      el("dlgCurDir").value = data.current_dir;
+      el("btnDirUp").onclick = () => { if (data.parent_dir) loadBrowseDir(data.parent_dir); };
+      el("btnSelectCurrentDir").onclick = () => {
+        const lines = el("refsInput").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        if (!lines.includes(data.current_dir)) lines.push(data.current_dir);
+        el("refsInput").value = lines.join("\n");
+        dlg.close();
+      };
+
+      const list = el("dlgList");
+      list.replaceChildren();
+      (data.entries || []).forEach((ent) => {
+        const row = document.createElement("div");
+        row.className = "dlg-item";
+        const nameSpan = document.createElement("span");
+        nameSpan.textContent = ent.is_dir ? `[目錄] ${ent.name}` : `${ent.name} (${ent.size_mb.toFixed(1)} MB)`;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = ent.is_dir ? "進入" : "選擇";
+        btn.addEventListener("click", () => {
+          if (ent.is_dir) {
+            loadBrowseDir(ent.path);
+          } else if (browseMode === "target") {
+            el("targetInput").value = ent.path;
+            dlg.close();
+          } else {
+            const lines = el("refsInput").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+            if (!lines.includes(ent.path)) lines.push(ent.path);
+            el("refsInput").value = lines.join("\n");
+            dlg.close();
+          }
+        });
+        row.appendChild(nameSpan);
+        row.appendChild(btn);
+        list.appendChild(row);
+      });
+    }
+
+    el("btnBrowseTarget").addEventListener("click", () => openBrowser("target"));
+    el("btnBrowseRefFile").addEventListener("click", () => openBrowser("refFile"));
+    el("btnBrowseRefDir").addEventListener("click", () => openBrowser("refDir"));
+
+    function previewPair(w) {
+      const dur = Math.max(1.0, (w.target_end_sec - w.target_start_sec));
+      const tUrl = `/api/audio_slice?path=${encodeURIComponent(lastResult.target_path)}&start=${encodeURIComponent(w.target_start_sec)}&dur=${encodeURIComponent(dur)}`;
+      const rUrl = `/api/audio_slice?path=${encodeURIComponent(w.best_ref_path)}&start=${encodeURIComponent(w.ref_start_sec)}&dur=${encodeURIComponent(dur)}`;
+      el("lblPlayTarget").textContent = `目標：${fmtTime(w.target_start_sec)}–${fmtTime(w.target_end_sec)} (${lastResult.target_name})`;
+      el("lblPlayRef").textContent = `參考：${fmtTime(w.ref_start_sec)}–${fmtTime(w.ref_end_sec)} (${w.best_ref})`;
+      const at = el("audioTarget");
+      const ar = el("audioRef");
+      at.src = tUrl;
+      ar.src = rUrl;
+    }
+
+    function drawTimeline(res) {
+      const canvas = el("timelineCanvas");
+      const dpr = window.devicePixelRatio || 1;
+      const wCss = canvas.clientWidth || 800;
+      const hCss = 150;
+      canvas.width = Math.round(wCss * dpr);
+      canvas.height = Math.round(hCss * dpr);
+      const ctx = canvas.getContext("2d");
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, wCss, hCss);
+
+      const wins = res.timeline || [];
+      if (!wins.length) return;
+      const padB = 22;
+      const plotH = hCss - padB - 10;
+      const thrY = hCss - padB - (res.copy_hash_thr_pct / 100) * plotH;
+
+      // Threshold dashed line
+      ctx.strokeStyle = "rgba(255, 92, 122, 0.55)";
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(0, thrY);
+      ctx.lineTo(wCss, thrY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const barW = Math.max(2, wCss / wins.length);
+      wins.forEach((w, idx) => {
+        const val = Math.max(2, w.hash_sim_pct);
+        const hBar = (val / 100) * plotH;
+        const x = idx * (wCss / wins.length);
+        const y = hCss - padB - hBar;
+        ctx.fillStyle = w.flagged ? "#ff5c7a" : (w.hash_sim_pct >= 30 ? "#f7b731" : "#3fe0b5");
+        ctx.fillRect(x, y, Math.max(1.5, barW - 0.8), hBar);
+      });
+
+      ctx.fillStyle = "#8b9bb4";
+      ctx.font = "11px monospace";
+      ctx.fillText("00:00", 6, hCss - 6);
+      ctx.fillText(fmtTime(res.target_duration_sec / 2), wCss / 2 - 16, hCss - 6);
+      ctx.fillText(fmtTime(res.target_duration_sec), wCss - 42, hCss - 6);
+
+      canvas.onmousemove = (e) => {
+        const rect = canvas.getBoundingClientRect();
+        const idx = Math.min(wins.length - 1, Math.max(0, Math.floor(((e.clientX - rect.left) / rect.width) * wins.length)));
+        const w = wins[idx];
+        el("hoverReadout").textContent = `${fmtTime(w.target_start_sec)}–${fmtTime(w.target_end_sec)} | Hash ${w.hash_sim_pct}% | Mel ${w.mel_sim_pct}% | ${w.best_ref}`;
+      };
+      canvas.onclick = (e) => {
+        const rect = canvas.getBoundingClientRect();
+        const idx = Math.min(wins.length - 1, Math.max(0, Math.floor(((e.clientX - rect.left) / rect.width) * wins.length)));
+        previewPair(wins[idx]);
+      };
+    }
+
+    window.addEventListener("resize", () => { if (lastResult) drawTimeline(lastResult); });
+
+    function renderResults(res) {
+      lastResult = res;
+      el("resultsSection").classList.remove("hidden");
+      el("btnExport").disabled = false;
+
+      const pill = el("verdictPill");
+      pill.textContent = res.verdict;
+      pill.className = "verdict-pill " + (res.verdict === "COPY_DETECTED" ? "v-danger" : (res.verdict === "MODERATE_OVERLAP" ? "v-warn" : "v-safe"));
+
+      el("kpiOverall").textContent = `${res.overall_similarity_pct.toFixed(2)}%`;
+      el("kpiOverallSub").textContent = `平均窗相似 ${res.mean_hash_sim_pct.toFixed(2)}%`;
+      el("kpiPeakHash").textContent = `${res.peak_hash_sim_pct.toFixed(2)}%`;
+      el("kpiPeakBit").textContent = `位元一致 ${res.peak_bit_agree_pct.toFixed(2)}%`;
+      el("kpiPeakMel").textContent = `${res.peak_mel_sim_pct.toFixed(2)}%`;
+      el("kpiFrameHit").textContent = `>=26/32b 命中 ${res.peak_frame_hit_pct.toFixed(2)}%`;
+      el("kpiFlaggedCov").textContent = `${res.flagged_coverage_pct.toFixed(2)}%`;
+      el("kpiMeta").textContent = `滑窗 ${res.window_pct}% (${res.window_sec}s) × ${res.window_count} 窗`;
+
+      drawTimeline(res);
+
+      const topBody = el("topMatchesBody");
+      topBody.replaceChildren();
+      (res.top_matches || []).forEach((w, idx) => {
+        const tr = document.createElement("tr");
+        const cells = [
+          `${fmtTime(w.target_start_sec)}–${fmtTime(w.target_end_sec)}`,
+          w.best_ref,
+          `${fmtTime(w.ref_start_sec)}–${fmtTime(w.ref_end_sec)}`,
+          `${w.hash_sim_pct.toFixed(2)}%`,
+          `${w.bit_agree_pct.toFixed(2)}%`,
+          `${w.frame_hit_pct.toFixed(2)}%`,
+          `${w.mel_sim_pct.toFixed(2)}%`,
+          w.flagged ? "高疑慮" : "正常",
+        ];
+        cells.forEach((val, ci) => {
+          const td = document.createElement("td");
+          if (ci >= 3 && ci <= 6) td.className = "num";
+          td.textContent = val;
+          if (ci === 7) td.style.color = w.flagged ? "var(--danger)" : "var(--accent)";
+          tr.appendChild(td);
+        });
+        const tdBtn = document.createElement("td");
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "chip";
+        btn.textContent = "載入 A/B 試聽";
+        btn.addEventListener("click", () => previewPair(w));
+        tdBtn.appendChild(btn);
+        tr.appendChild(tdBtn);
+        topBody.appendChild(tr);
+        if (idx === 0) previewPair(w);
+      });
+
+      const refBody = el("perRefBody");
+      refBody.replaceChildren();
+      (res.per_ref_summary || []).forEach((r) => {
+        const tr = document.createElement("tr");
+        const vals = [
+          r.ref_name,
+          r.duration_sec.toFixed(1),
+          `${r.peak_hash_sim_pct.toFixed(2)}%`,
+          `${r.mean_hash_sim_pct.toFixed(2)}%`,
+          `${r.peak_mel_sim_pct.toFixed(2)}%`,
+          String(r.flagged_windows),
+          `${fmtTime(r.peak_target_sec || 0)} -> ${fmtTime(r.peak_ref_sec || 0)}`,
+        ];
+        vals.forEach((val, ci) => {
+          const td = document.createElement("td");
+          if (ci >= 1 && ci <= 5) td.className = "num";
+          td.textContent = val;
+          tr.appendChild(td);
+        });
+        refBody.appendChild(tr);
+      });
+    }
+
+    el("btnExport").addEventListener("click", () => {
+      if (!lastResult) return;
+      const blob = new Blob([JSON.stringify(lastResult, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `similarity_${lastResult.target_name}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    el("btnRun").addEventListener("click", async () => {
+      const target = el("targetInput").value.trim();
+      const refs = el("refsInput").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      if (!target || !refs.length) {
+        el("statusText").textContent = "請先填寫目標音檔與至少一個參考路徑";
+        return;
+      }
+      el("btnRun").disabled = true;
+      el("progressFill").style.width = "3%";
+      el("statusText").textContent = "提交分析工作...";
+
+      try {
+        const resp = await fetch("/api/analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            target,
+            refs,
+            window_pct: Number(el("winPctNum").value) || 2.0,
+            hop_ratio: Number(el("hopRatioSelect").value) || 0.5,
+            copy_hash_thr: Number(el("hashThrInput").value) || 45.0,
+            copy_mel_thr: Number(el("melThrInput").value) || 65.0,
+          }),
+        });
+        const job = await resp.json();
+        if (!resp.ok) throw new Error(job.error || "啟動失敗");
+
+        clearInterval(pollTimer);
+        pollTimer = setInterval(async () => {
+          const jr = await fetch(`/api/job/${encodeURIComponent(job.job_id)}`);
+          const jd = await jr.json();
+          el("progressFill").style.width = `${jd.progress_pct || 0}%`;
+          el("statusText").textContent = jd.message || jd.status;
+          if (jd.status === "done") {
+            clearInterval(pollTimer);
+            el("btnRun").disabled = false;
+            renderResults(jd.result);
+          } else if (jd.status === "error") {
+            clearInterval(pollTimer);
+            el("btnRun").disabled = false;
+            el("statusText").textContent = `失敗：${jd.error}`;
+          }
+        }, 450);
+      } catch (err) {
+        el("btnRun").disabled = false;
+        el("statusText").textContent = `錯誤：${err.message}`;
+      }
+    });
+
+    loadPresets();
+  </script>
+</body>
+</html>

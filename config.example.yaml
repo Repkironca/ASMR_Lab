@@ -1,0 +1,79 @@
+# ASMR_Lab Configuration Template
+# 請複製為 config.yaml 後再填入你自己的 Telegram 來源與設定（config.yaml 已被 .gitignore 排除）
+storage:
+  output_dir: data/audio
+  tmp_dir: data/tmp
+  quarantine_dir: data/quarantine
+  manifest_db: data/manifest.db
+  # 統一轉為 44.1kHz 16-bit 立體聲無損 FLAC（比 WAV 省 40%~60% 空間且零失真）
+  target_format: flac
+  sample_rate: 44100
+  flac_compression_level: 6
+  # C 槽剩餘空間低於此數值 (GB) 立即自動停止下載，避免塞爆系統碟
+  min_free_disk_gb: 20.0
+  # 本機資料集容量上限 (GB)，達標自動停止
+  max_dataset_gb: 40.0
+  # 是否保留不合格的單聲道 / 假立體聲 / 過短檔案到 quarantine_dir（預設 false 直接刪除省空間）
+  keep_quarantine: false
+  supported_audio_exts:
+    - ".wav"
+    - ".flac"
+    - ".mp3"
+    - ".m4a"
+    - ".ogg"
+    - ".opus"
+    - ".aac"
+    - ".wma"
+  supported_video_exts:
+    - ".mp4"
+    - ".mkv"
+    - ".mov"
+    - ".webm"
+  supported_archive_exts:
+    - ".zip"
+    - ".7z"
+
+# 雙耳立體聲物理體檢門檻
+audio_audit:
+  min_duration_sec: 30
+  # 左右聲道相關係數 >= 0.995 且 Side/Mid <= -30dB 判定為假立體聲 / 單聲道
+  mono_corr_threshold: 0.995
+  mono_side_mid_db_threshold: -30.0
+  # 左右耳能量差 (ILD) 標準差 >= 2.0 dB 代表有明顯貼耳雙耳動態移動
+  binaural_ild_std_threshold_db: 2.0
+  # 16kHz~20kHz 相對 1kHz~8kHz 高頻能量比 >= -45 dB 代表無損全頻寬（無低通截斷）
+  lossless_hf_ratio_threshold_db: -45.0
+
+# Telegram 抓取與標籤繼承規則
+telegram:
+  # 每抓一個檔案間隔秒數，避免觸發 FloodWait
+  download_delay_sec: 1.5
+  # 同一個相簿 (grouped_id) 只要主貼文含指定標籤，相簿內所有檔案自動繼承標籤
+  inherit_album_tags: true
+  # 媒體訊息若回覆帶有標籤的主貼文，自動繼承標籤
+  inherit_reply_tags: true
+  # 若頻道習慣「先發一篇純文字標籤貼文 N，再連續發 N+1..N+k 音檔」，設 > 0 可向後繼承
+  follow_after_header_msgs: 0
+
+# 下載任務設定範例（執行 list_channels.py 後把目標頻道與標籤填入自己的 config.yaml）
+# language_pool 建議：notalk / sleep / ja / en / zh / ko
+jobs:
+  - name: demo_binaural_notalk
+    enabled: false
+    # 可填頻道 @username、邀請連結或數字 ID（建議用 list_channels.py 查出的數字 ID）
+    channel: "@your_channel_username"
+    language_pool: notalk
+    # 任一符合即可 (OR)；留空 [] 代表抓該頻道全部符合副檔名的音訊/影片/壓縮檔
+    include_tags:
+      - "#耳舔"
+      - "#掏耳"
+      - "KU100"
+      - "3Dio"
+    # 包含任一關鍵字即跳過（例如 BGM 或純雜談）
+    exclude_tags:
+      - "#BGM"
+      - "#純聊天"
+    # 最多往回掃描幾則最新訊息（null 代表掃全部）
+    limit_messages: 500
+    # 此任務最多下載幾個檔案（null 代表不限）
+    max_files: 50

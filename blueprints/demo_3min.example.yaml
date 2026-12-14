@@ -1,0 +1,80 @@
+name: demo_3min_example
+title: "可控三分鐘雙耳 ASMR Demo 範本"
+crossfade_sec: 1.0
+pause_between_clips_sec: 0.35
+room_tone_db: -68.0
+max_output_noise_floor_db: -54.0
+peak_limit_db: -1.0
+
+scenes:
+  - name: scene_1_left_intro
+    label: "左耳慢速輕柔導入"
+    target_duration_sec: 40.0
+    ear_side: left_ear
+    speed: slow
+    wetness:
+      - soft_breathy
+      - moist_rhythmic
+    prefer_tags:
+      - "ear licking"
+      - "breathy exhale"
+    target_dbfs: -23.0
+
+  - name: scene_2_breathy_pause
+    label: "自然換氣與低強度過渡"
+    target_duration_sec: 12.0
+    ear_side: center_binaural
+    speed: slow
+    wetness:
+      - soft_breathy
+      - moist_rhythmic
+    prefer_tags:
+      - "breathy exhale"
+    target_dbfs: -28.0
+    extra_pause_sec: 0.9
+
+  - name: scene_3_right_buildup
+    label: "右耳漸強濕潤舔耳"
+    target_duration_sec: 50.0
+    ear_side: right_ear
+    speed:
+      - medium
+      - fast
+    wetness:
+      - wet_intense
+      - moist_rhythmic
+    prefer_tags:
+      - "ear licking"
+      - "ear sucking"
+      - "mouth sounds"
+    target_dbfs: -19.0
+
+  - name: scene_4_binaural_climax
+    label: "左右耳交替高強度貼耳舔耳"
+    target_duration_sec: 55.0
+    ear_side: alternating_binaural
+    speed:
+      - fast
+      - medium
+    wetness:
+      - wet_intense
+      - moist_rhythmic
+    prefer_tags:
+      - "ear licking"
+      - "ear sucking"
+      - "mouth sounds"
+    target_dbfs: -18.0
+
+  - name: scene_5_soothing_outro
+    label: "舒緩吐息收尾"
+    target_duration_sec: 30.0
+    ear_side: center_binaural
+    speed: slow
+    wetness:
+      - soft_breathy
+      - moist_rhythmic
+    prefer_tags:
+      - "breathy exhale"
+      - "ear licking"
+    target_dbfs: -25.0
+    extra_pause_sec: 0.6
