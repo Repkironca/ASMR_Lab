@@ -11,10 +11,10 @@
 - **Telegram 素材抓取與雙耳物理體檢**
   - `src/tg_fetch.py`：支援頻道標籤、訊息 ID 精準抓取、相簿/回覆標籤繼承與壓縮檔解包，自動轉為 `44.1kHz 16-bit` 立體聲無損 FLAC 並檢驗左右分離度（ILD Std）與高頻頻寬。
   - `src/inspect_dataset.py`：檢視 `data/manifest.db` 素材統計。
-- **聲學切片、雙引擎去人聲與主動學習分類庫**
-  - `src/segment_tagger.py`：依能量波谷切段並自動標記左右耳、節奏速度、口水濕度與停頓特徵。
-  - `src/prepare_whisper_pack.py` + `colab_jobs/step1b_whisper_audit.py` + `src/speech_filter.py`：結合本機 Silero VAD 與 Colab Whisper `turbo` 聽寫掃描，濾除耳語與人聲。
-  - `src/audio_taxonomy.py` + `colab_jobs/step_clap_embed.py`：以 `LAION-CLAP` 語意嵌入與 14 維物理聲學特徵執行非破壞性聚類、零樣本機率推論與人類回饋原型記憶學習。
+- **聲學切片、雙引擎去人聲與多軸主動學習分類庫**
+  - `src/segment_tagger.py`：依能量波谷切段並基於 100ms／1s 雙耳包絡與相關係數自動區分左耳、右耳、雙耳交替、雙耳同時（含不對稱雙耳）與居中同源，同時標記節奏速度、口水濕度與停頓特徵。
+  - `src/prepare_whisper_pack.py` + `colab_jobs/step1b_whisper_audit.py` + `src/speech_filter.py`：結合本機分耳 `Silero VAD` 與 Colab Whisper `turbo` 聽寫掃描，識別、隔離或分耳無損回收含人聲／耳語片段。
+  - `src/audio_taxonomy.py` + `colab_jobs/step_clap_embed.py`：以 `LAION-CLAP` 語意嵌入與 22 維物理聲學、雙耳包絡相關與語音帶諧波特徵執行非破壞性聚類，並訓練四軸正交獨立多標籤分類器（空間方向／人聲狀態／原子動作道具／強度風格）。
 - **訓練集組裝與雲端 LoRA 訓練 / 生成**
   - `src/dataset_builder.py`：依原檔真實底噪過濾高底噪異常、整併 28–45s 無剪接長窗與雙耳同時配對訓練樣本。
   - `colab_jobs/step2_train_and_gen.py` & `colab_jobs/step3_infer_10min_spatial.py`：透過 WSL `google-colab-cli` 在 Colab GPU 訓練純 `diffusers` (`StableAudioDiTModel`) + `peft` LoRA（含 EMA 與 cosine v-prediction），並使用 RePaint 潛空間外推與 Whisper 零人聲複檢產生連續音軌。

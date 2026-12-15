@@ -103,8 +103,10 @@ def _build_prompt(
         "left_ear": "left ear dominant",
         "right_ear": "right ear dominant",
         "alternating_binaural": "alternating left and right ears",
+        "simultaneous_binaural": "both ears simultaneously, dual binaural close-up",
+        "both_ears_simultaneous": "both ears simultaneously, dual binaural close-up",
         "center_binaural": "centered binaural close-up",
-    }[ear_side]
+    }.get(ear_side, "binaural close-up")
     wet_phrase = {
         "wet_intense": "wet intense saliva texture",
         "moist_rhythmic": "moist rhythmic texture",
@@ -121,10 +123,21 @@ def _build_prompt(
     )
 
 
+def _safe_pearson(x: np.ndarray, y: np.ndarray) -> float:
+    if x.size < 2 or y.size < 2:
+        return 1.0
+    xc = x - np.mean(x)
+    yc = y - np.mean(y)
+    denom = math.sqrt(float(np.dot(xc, xc)) * float(np.dot(yc, yc)))
+    if denom <= 1e-18:
+        return 1.0
+    return float(max(-1.0, min(1.0, float(np.dot(xc, yc)) / denom)))
+
+
 def _analyze_clip(clip: np.ndarray, sr: int, style_tags: list[str]) -> dict[str, Any] | None:
     """Compute physical acoustic descriptors and return None if silent."""
     left = clip[:, 0].astype(np.float64, copy=False)
-    right = clip[:, 1].astype(np.float64, copy=False)
+    right = clip[:, 1].astype(np.float64, copy=False) if clip.shape[1] >= 2 else left
     n = clip.shape[0]
     if n < sr:
         return None
@@ -137,29 +150,106 @@ def _analyze_clip(clip: np.ndarray, sr: int, style_tags: list[str]) -> dict[str,
         return None
 
     ild_mean_db = 20.0 * math.log10((rms_l + 1e-6) / (rms_r + 1e-6))
+    lr_corr = _safe_pearson(left, right)
 
-    # 1s window ILD std
+    # 100 ms per-ear envelopes for fine-grained simultaneous vs single-ear & crosstalk checks
+    hop_100 = max(int(0.1 * sr), 1)
+    n_100 = n // hop_100
+    l_win100 = left[: n_100 * hop_100].reshape(n_100, hop_100)
+    r_win100 = right[: n_100 * hop_100].reshape(n_100, hop_100)
+    l_rms100 = np.sqrt(np.mean(l_win100 * l_win100, axis=1) + 1e-12)
+    r_rms100 = np.sqrt(np.mean(r_win100 * r_win100, axis=1) + 1e-12)
+    l100_db = 20.0 * np.log10(l_rms100 + 1e-12)
+    r100_db = 20.0 * np.log10(r_rms100 + 1e-12)
+    t100_db = 20.0 * np.log10(np.sqrt(0.5 * (l_rms100 * l_rms100 + r_rms100 * r_rms100)) + 1e-12)
+
+    act100 = t100_db > max(-55.0, float(np.percentile(t100_db, 95)) - 26.0)
+    if int(np.sum(act100)) < 5:
+        act100 = np.ones(n_100, dtype=bool)
+    ild100 = l100_db[act100] - r100_db[act100]
+    only_left_100 = float(np.mean(ild100 > 5.5))
+    only_right_100 = float(np.mean(ild100 < -5.5))
+    both_bal_100 = float(np.mean(np.abs(ild100) <= 5.5))
+
+    env_lr_corr = _safe_pearson(l100_db, r100_db)
+    left_peak_db = float(np.percentile(l100_db, 95))
+    right_peak_db = float(np.percentile(r100_db, 95))
+    left_dr_db = left_peak_db - float(np.percentile(l100_db, 5))
+    right_dr_db = right_peak_db - float(np.percentile(r100_db, 5))
+
+    # 1s macro ILD windows to separate macro alternating panning from simultaneous dual-ear
     win_1s = sr
     n_1s = n // win_1s
-    ild_vals: list[float] = []
-    if n_1s >= 2:
-        l_w = left[: n_1s * win_1s].reshape(n_1s, win_1s)
-        r_w = right[: n_1s * win_1s].reshape(n_1s, win_1s)
-        lw_rms = np.sqrt(np.mean(l_w * l_w, axis=1))
-        rw_rms = np.sqrt(np.mean(r_w * r_w, axis=1))
-        act = (20.0 * np.log10(np.sqrt(0.5 * (lw_rms**2 + rw_rms**2)) + 1e-12)) > -55.0
-        if np.any(act):
-            ild_vals = (20.0 * np.log10((lw_rms[act] + 1e-6) / (rw_rms[act] + 1e-6))).tolist()
-    ild_std_db = float(np.std(ild_vals)) if len(ild_vals) >= 2 else 0.0
+    l_w = left[: n_1s * win_1s].reshape(n_1s, win_1s)
+    r_w = right[: n_1s * win_1s].reshape(n_1s, win_1s)
+    lw_rms = np.sqrt(np.mean(l_w * l_w, axis=1) + 1e-12)
+    rw_rms = np.sqrt(np.mean(r_w * r_w, axis=1) + 1e-12)
+    l1s_db = 20.0 * np.log10(lw_rms + 1e-12)
+    r1s_db = 20.0 * np.log10(rw_rms + 1e-12)
+    t1s_db = 20.0 * np.log10(np.sqrt(0.5 * (lw_rms * lw_rms + rw_rms * rw_rms)) + 1e-12)
 
-    if ild_std_db >= 4.0 and abs(ild_mean_db) < 4.5:
+    act1s = t1s_db > max(-55.0, float(np.percentile(t1s_db, 95)) - 24.0)
+    if int(np.sum(act1s)) < 2:
+        act1s = np.ones(n_1s, dtype=bool)
+    ild1s = l1s_db[act1s] - r1s_db[act1s]
+    ild_std_db = float(np.std(ild1s)) if len(ild1s) >= 2 else 0.0
+    only_left_1s = float(np.mean(ild1s > 5.0))
+    only_right_1s = float(np.mean(ild1s < -5.0))
+    both_bal_1s = float(np.mean(np.abs(ild1s) <= 5.0))
+
+    asymmetric_dual = False
+    if (
+        only_left_1s >= 0.20
+        and only_right_1s >= 0.20
+        and both_bal_1s < 0.45
+        and ild_std_db >= 10.0
+        and env_lr_corr < 0.60
+    ):
         ear_side = "alternating_binaural"
-    elif ild_mean_db >= 2.5:
-        ear_side = "left_ear"
-    elif ild_mean_db <= -2.5:
-        ear_side = "right_ear"
-    else:
+    elif (
+        env_lr_corr >= 0.65
+        and abs(ild_mean_db) < 9.5
+        and (lr_corr >= 0.15 or both_bal_1s >= 0.45)
+    ) or (env_lr_corr >= 0.80 and ild_std_db < 5.0 and abs(ild_mean_db) < 12.0):
         ear_side = "center_binaural"
+    elif (only_left_1s >= 0.60 and only_right_1s < 0.10) or (
+        ild_mean_db >= 5.5 and only_right_100 < 0.05
+    ):
+        if (
+            env_lr_corr < 0.30
+            and right_peak_db > -46.0
+            and right_dr_db >= 10.0
+            and (
+                only_right_100 >= 0.05
+                or (right_dr_db >= 14.0 and abs(ild_mean_db) >= 15.0 and lr_corr < 0.15)
+            )
+        ):
+            ear_side = "simultaneous_binaural"
+            asymmetric_dual = True
+        else:
+            ear_side = "left_ear"
+    elif (only_right_1s >= 0.60 and only_left_1s < 0.10) or (
+        ild_mean_db <= -5.5 and only_left_100 < 0.05
+    ):
+        if (
+            env_lr_corr < 0.30
+            and left_peak_db > -46.0
+            and left_dr_db >= 10.0
+            and (
+                only_left_100 >= 0.05
+                or (left_dr_db >= 14.0 and abs(ild_mean_db) >= 15.0 and lr_corr < 0.15)
+            )
+        ):
+            ear_side = "simultaneous_binaural"
+            asymmetric_dual = True
+        else:
+            ear_side = "right_ear"
+    elif both_bal_1s >= 0.40 or (only_left_100 >= 0.15 and only_right_100 >= 0.15):
+        ear_side = "simultaneous_binaural"
+    elif ild_mean_db > 0.0:
+        ear_side = "left_ear"
+    else:
+        ear_side = "right_ear"
 
     # Macro-smoothed onset rate (20ms frames smoothed by 200ms kernel, >= 300ms spacing)
     hop_20 = max(int(0.02 * sr), 1)
@@ -220,11 +310,23 @@ def _analyze_clip(clip: np.ndarray, sr: int, style_tags: list[str]) -> dict[str,
 
     return {
         "ear_side": ear_side,
+        "spatial_mode": ear_side,
+        "asymmetric_dual": asymmetric_dual,
         "speed": speed,
         "wetness": wetness,
         "pause_ratio": round(pause_ratio, 3),
         "ild_mean_db": round(ild_mean_db, 2),
         "ild_std_db": round(ild_std_db, 2),
+        "lr_corr": round(lr_corr, 4),
+        "env_lr_corr": round(env_lr_corr, 4),
+        "only_left_ratio": round(only_left_100, 4),
+        "only_right_ratio": round(only_right_100, 4),
+        "both_bal_ratio": round(both_bal_100, 4),
+        "only_left_1s": round(only_left_1s, 4),
+        "only_right_1s": round(only_right_1s, 4),
+        "both_bal_1s": round(both_bal_1s, 4),
+        "left_peak_db": round(left_peak_db, 2),
+        "right_peak_db": round(right_peak_db, 2),
         "rms_db": round(rms_db, 2),
         "hf_wetness_db": round(hf_wetness_db, 2),
         "onset_rate_hz": round(onset_rate_hz, 2),
@@ -336,11 +438,23 @@ def run_segment_tagger(
                 "source_start_sec": round(s0 / sr, 3),
                 "source_end_sec": round(s1 / sr, 3),
                 "ear_side": info["ear_side"],
+                "spatial_mode": info["spatial_mode"],
+                "asymmetric_dual": info["asymmetric_dual"],
                 "speed": info["speed"],
                 "wetness": info["wetness"],
                 "pause_ratio": info["pause_ratio"],
                 "ild_mean_db": info["ild_mean_db"],
                 "ild_std_db": info["ild_std_db"],
+                "lr_corr": info["lr_corr"],
+                "env_lr_corr": info["env_lr_corr"],
+                "only_left_ratio": info["only_left_ratio"],
+                "only_right_ratio": info["only_right_ratio"],
+                "both_bal_ratio": info["both_bal_ratio"],
+                "only_left_1s": info["only_left_1s"],
+                "only_right_1s": info["only_right_1s"],
+                "both_bal_1s": info["both_bal_1s"],
+                "left_peak_db": info["left_peak_db"],
+                "right_peak_db": info["right_peak_db"],
                 "rms_db": info["rms_db"],
                 "hf_wetness_db": info["hf_wetness_db"],
                 "onset_rate_hz": info["onset_rate_hz"],

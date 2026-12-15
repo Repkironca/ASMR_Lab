@@ -18,13 +18,19 @@ import soundfile as sf
 from rich.console import Console
 from rich.table import Table
 from scipy.cluster.hierarchy import fcluster, linkage
-from scipy.signal import resample_poly, welch
+from scipy.optimize import minimize
+from scipy.signal import butter, resample_poly, sosfiltfilt, welch
+from scipy.stats import rankdata
 from silero_vad_lite import SileroVAD
 
 from .config_loader import load_config
 from .db import connect_db
 from .segment_tagger import _analyze_clip
-from .speech_filter import _is_whisper_real_speech, _score_clip_speech
+from .speech_filter import (
+    _is_whisper_real_speech,
+    _score_audio_array_speech,
+    _score_clip_speech,
+)
 
 console = Console()
 
@@ -191,7 +197,24 @@ DSP_FEATURE_KEYS: tuple[str, ...] = (
     "ild_std_db",
     "lr_corr",
     "vad_speech_ratio",
+    "env_lr_corr",
+    "only_left_ratio",
+    "only_right_ratio",
+    "both_bal_ratio",
+    "vad_left_ratio",
+    "vad_right_ratio",
+    "voicing_ratio",
+    "voicing_p85",
 )
+
+SPATIAL_ZH_MAP: dict[str, str] = {
+    "left_ear": "左耳單側",
+    "right_ear": "右耳單側",
+    "alternating_binaural": "雙耳交替",
+    "simultaneous_binaural": "雙耳同時",
+    "both_ears_simultaneous": "雙耳同時",
+    "center_binaural": "雙耳居中同源",
+}
 
 
 def _format_mmss(sec: float) -> str:
@@ -310,7 +333,86 @@ def _match_whisper_for_clip(
     return "", ""
 
 
-def _compute_dsp_features(clip: np.ndarray, sr: int, base_rec: dict[str, Any]) -> dict[str, float]:
+def _channel_speech_band_voicing(sig: np.ndarray, sr: int) -> tuple[float, float]:
+    """Compute vectorized 120-3500 Hz harmonic voicing ratio and p85."""
+    n = sig.shape[0]
+    if n < max(int(0.1 * sr), 128):
+        return 0.0, 0.0
+    hi_hz = min(3500.0, 0.45 * sr)
+    lo_hz = min(120.0, hi_hz * 0.5)
+    sos = butter(4, [lo_hz / (0.5 * sr), hi_hz / (0.5 * sr)], btype="bandpass", output="sos")
+    sig64 = sig.astype(np.float64, copy=False)
+    bp = sosfiltfilt(sos, sig64) if n > 64 else sig64
+
+    if sr == 44100:
+        bp16 = resample_poly(bp, 160, 441)
+    elif sr != 16000:
+        g = math.gcd(16000, sr)
+        bp16 = resample_poly(bp, 16000 // g, sr // g)
+    else:
+        bp16 = bp
+
+    win = 640  # 40ms @ 16kHz
+    hop = 320  # 20ms @ 16kHz
+    if len(bp16) < win:
+        return 0.0, 0.0
+
+    frames = np.lib.stride_tricks.sliding_window_view(bp16, win)[::hop]
+    rms_all = math.sqrt(float(np.mean(bp16 * bp16)) + 1e-12)
+    frame_rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    act = frames[frame_rms >= max(rms_all * 0.25, 1e-4)]
+    if act.shape[0] == 0:
+        return 0.0, 0.0
+
+    act = act - np.mean(act, axis=1, keepdims=True)
+    n_fft = 2048
+    spec = np.fft.rfft(act, n=n_fft, axis=1)
+    ac = np.fft.irfft(spec.real * spec.real + spec.imag * spec.imag, n=n_fft, axis=1)
+    ac0 = np.maximum(ac[:, 0:1], 1e-12)
+    ac_norm = ac[:, :win] / ac0
+    pks = np.max(ac_norm[:, 35:161], axis=1)
+    return float(np.mean(pks >= 0.45)), float(np.percentile(pks, 85))
+
+
+def _compute_speech_band_voicing(clip: np.ndarray, sr: int) -> dict[str, float]:
+    """Compute per-ear speech-band (120-3500 Hz) harmonic voicing metrics."""
+    vr_l, vp_l = _channel_speech_band_voicing(clip[:, 0], sr)
+    if clip.shape[1] >= 2:
+        vr_r, vp_r = _channel_speech_band_voicing(clip[:, 1], sr)
+    else:
+        vr_r, vp_r = vr_l, vp_l
+    return {
+        "voicing_left_ratio": round(vr_l, 4),
+        "voicing_right_ratio": round(vr_r, 4),
+        "voicing_left_p85": round(vp_l, 4),
+        "voicing_right_p85": round(vp_r, 4),
+        "voicing_ratio": round(max(vr_l, vr_r), 4),
+        "voicing_p85": round(max(vp_l, vp_r), 4),
+    }
+
+
+def _infer_vocal_side(vad_metrics: dict[str, Any], voicing_metrics: dict[str, float]) -> str:
+    vad_side = str(vad_metrics.get("vad_vocal_side", "none"))
+    if vad_side != "none":
+        return vad_side
+    vr_l = float(voicing_metrics.get("voicing_left_ratio", 0.0))
+    vr_r = float(voicing_metrics.get("voicing_right_ratio", 0.0))
+    if max(vr_l, vr_r) >= 0.30 and float(voicing_metrics.get("voicing_p85", 0.0)) >= 0.75:
+        if vr_l >= 1.8 * max(vr_r, 0.02):
+            return "left"
+        if vr_r >= 1.8 * max(vr_l, 0.02):
+            return "right"
+        return "both"
+    return "none"
+
+
+def _compute_dsp_features(
+    clip: np.ndarray,
+    sr: int,
+    base_rec: dict[str, Any],
+    vad_metrics: dict[str, Any] | None = None,
+    voicing_metrics: dict[str, float] | None = None,
+) -> dict[str, float]:
     left = clip[:, 0].astype(np.float64, copy=False)
     right = clip[:, 1].astype(np.float64, copy=False) if clip.shape[1] >= 2 else left
     mono = 0.5 * (left + right)
@@ -362,6 +464,9 @@ def _compute_dsp_features(clip: np.ndarray, sr: int, base_rec: dict[str, Any]) -
         spectral_centroid_hz = 1000.0
         spectral_flatness = 0.0
 
+    vm = vad_metrics or base_rec
+    vom = voicing_metrics or base_rec
+    vad_speech = float(vm.get("speech_ratio", vm.get("vad_speech_ratio", 0.0)))
     return {
         "sub_pressure_db": round(sub_pressure_db, 2),
         "dry_friction_db": round(dry_friction_db, 2),
@@ -375,7 +480,48 @@ def _compute_dsp_features(clip: np.ndarray, sr: int, base_rec: dict[str, Any]) -
         "pause_ratio": round(float(base_rec.get("pause_ratio", 0.0)), 3),
         "abs_ild_mean_db": round(abs(float(base_rec.get("ild_mean_db", 0.0))), 2),
         "ild_std_db": round(float(base_rec.get("ild_std_db", 0.0)), 2),
-        "lr_corr": round(lr_corr, 4),
+        "lr_corr": round(float(base_rec.get("lr_corr", lr_corr)), 4),
+        "vad_speech_ratio": round(vad_speech, 4),
+        "env_lr_corr": round(float(base_rec.get("env_lr_corr", lr_corr)), 4),
+        "only_left_ratio": round(float(base_rec.get("only_left_ratio", 0.0)), 4),
+        "only_right_ratio": round(float(base_rec.get("only_right_ratio", 0.0)), 4),
+        "both_bal_ratio": round(float(base_rec.get("both_bal_ratio", 0.0)), 4),
+        "vad_left_ratio": round(float(vm.get("vad_left_ratio", vad_speech)), 4),
+        "vad_right_ratio": round(float(vm.get("vad_right_ratio", vad_speech)), 4),
+        "voicing_ratio": round(float(vom.get("voicing_ratio", 0.0)), 4),
+        "voicing_p85": round(float(vom.get("voicing_p85", 0.0)), 4),
+    }
+
+
+def _extract_clip_acoustics(
+    clip_audio: np.ndarray,
+    sr: int,
+    rec: dict[str, Any],
+    vad: SileroVAD,
+) -> dict[str, Any]:
+    """Shared acoustic/spatial/VAD/voicing extraction for pack preparation and feature refresh."""
+    analyzed = _analyze_clip(clip_audio, sr, rec.get("style_tags", ["ear licking"]))
+    base_rec = {**rec, **analyzed} if analyzed else dict(rec)
+    vad_metrics = _score_audio_array_speech(vad, clip_audio, sr, prob_thr=0.40)
+    voicing_metrics = _compute_speech_band_voicing(clip_audio, sr)
+    dsp = _compute_dsp_features(
+        clip_audio, sr, base_rec, vad_metrics=vad_metrics, voicing_metrics=voicing_metrics
+    )
+    vocal_side = _infer_vocal_side(vad_metrics, voicing_metrics)
+    return {
+        **base_rec,
+        **dsp,
+        **voicing_metrics,
+        "vad_speech_ratio": vad_metrics["speech_ratio"],
+        "vad_left_ratio": vad_metrics["vad_left_ratio"],
+        "vad_right_ratio": vad_metrics["vad_right_ratio"],
+        "vad_left_max": vad_metrics["vad_left_max"],
+        "vad_right_max": vad_metrics["vad_right_max"],
+        "vad_max_prob": vad_metrics["max_speech_prob"],
+        "vad_max_contiguous_ms": vad_metrics["max_contiguous_speech_ms"],
+        "vad_vocal_side": vad_metrics["vad_vocal_side"],
+        "vocal_side": vocal_side,
+        "noise_floor_db": vad_metrics["noise_floor_db"],
     }
 
 
@@ -416,14 +562,7 @@ def _process_single_pack_clip(rec: dict[str, Any]) -> tuple[dict[str, Any], dict
         return None
 
     clip_audio, sr = sf.read(str(clip_path), dtype="float32", always_2d=True)
-    base_rec = rec
-    if "onset_rate_hz" not in rec or "ild_mean_db" not in rec:
-        analyzed = _analyze_clip(clip_audio, sr, rec.get("style_tags", ["ear licking"]))
-        if analyzed:
-            base_rec = {**rec, **analyzed}
-
-    dsp = _compute_dsp_features(clip_audio, sr, base_rec)
-    vad_metrics = _score_clip_speech(vad, clip_path, prob_thr=0.40)
+    acoustics = _extract_clip_acoustics(clip_audio, sr, rec, vad)
     w_tag, w_text = _match_whisper_for_clip(rec, w_map, w_intervals)
 
     jname = str(rec.get("job_name", ""))
@@ -442,12 +581,7 @@ def _process_single_pack_clip(rec: dict[str, Any]) -> tuple[dict[str, Any], dict
     disp_title = _display_title(orig_fn, cap_snip, rec.get("source_file", ""))
 
     enriched = {
-        **base_rec,
-        **dsp,
-        "vad_speech_ratio": vad_metrics["speech_ratio"],
-        "vad_max_prob": vad_metrics["max_speech_prob"],
-        "vad_max_contiguous_ms": vad_metrics["max_contiguous_speech_ms"],
-        "noise_floor_db": vad_metrics["noise_floor_db"],
+        **acoustics,
         "whisper_flagged": bool(w_tag),
         "whisper_tag": w_tag or "",
         "whisper_text": w_text,
@@ -465,6 +599,78 @@ def _process_single_pack_clip(rec: dict[str, Any]) -> tuple[dict[str, Any], dict
         "duration_sec": rec.get("duration_sec", round(clip_audio.shape[0] / sr, 2)),
     }
     return enriched, pack_row
+
+
+def _process_refresh_clip(rec: dict[str, Any]) -> dict[str, Any] | None:
+    clips_dir: Path = _WORKER_CTX["clips_dir"]
+    vad: SileroVAD = _WORKER_CTX["vad"]
+    fn = rec["file_name"]
+    clip_path = clips_dir / Path(fn).name
+    if not clip_path.exists():
+        clip_path = clips_dir / fn
+    if not clip_path.exists():
+        return None
+    clip_audio, sr = sf.read(str(clip_path), dtype="float32", always_2d=True)
+    return _extract_clip_acoustics(clip_audio, sr, rec, vad)
+
+
+def run_refresh_features(lib_dir: Path, clips_dir: Path, workers: int = 4) -> dict[str, Any]:
+    """Recompute 22-dim spatial, voicing, and per-ear VAD features locally without re-running CLAP."""
+    feat_path = lib_dir / "acoustic_features.jsonl"
+    if not feat_path.exists():
+        raise FileNotFoundError(f"找不到 {feat_path}")
+
+    records = [
+        json.loads(line)
+        for line in feat_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    ctx = {"clips_dir": clips_dir}
+    updated: list[dict[str, Any]] = []
+
+    if workers <= 1:
+        _init_pack_worker(ctx)
+        for idx, rec in enumerate(records, start=1):
+            res = _process_refresh_clip(rec)
+            if res is not None:
+                updated.append(res)
+            if idx % 200 == 0 or idx == len(records):
+                console.print(f"重算 22 維聲學與空間特徵：{idx}/{len(records)}")
+    else:
+        with ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_init_pack_worker,
+            initargs=(ctx,),
+        ) as pool:
+            for idx, res in enumerate(pool.map(_process_refresh_clip, records, chunksize=24), start=1):
+                if res is not None:
+                    updated.append(res)
+                if idx % 200 == 0 or idx == len(records):
+                    console.print(f"重算 22 維聲學與空間特徵 ({workers} workers)：{idx}/{len(records)}")
+
+    tmp_path = feat_path.with_suffix(".jsonl.tmp")
+    tmp_path.write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in updated),
+        encoding="utf-8",
+    )
+    tmp_path.replace(feat_path)
+
+    sp_counts = Counter(r.get("spatial_mode") or r.get("ear_side", "") for r in updated)
+    vs_counts = Counter(r.get("vocal_side", "none") for r in updated)
+    tbl = Table(title=f"特徵重算完成（{len(updated)} 段）-> {lib_dir}")
+    tbl.add_column("維度", style="bold")
+    tbl.add_column("分佈", style="cyan")
+    tbl.add_row(
+        "spatial_mode",
+        " ｜ ".join(f"{SPATIAL_ZH_MAP.get(k, k)} ({k}): {v}" for k, v in sp_counts.most_common()),
+    )
+    tbl.add_row("vocal_side", " ｜ ".join(f"{k}: {v}" for k, v in vs_counts.most_common()))
+    console.print(tbl)
+    return {
+        "updated_clips": len(updated),
+        "spatial_counts": dict(sp_counts),
+        "vocal_side_counts": dict(vs_counts),
+    }
 
 
 def run_prepare_pack(
@@ -643,17 +849,34 @@ def _format_rep_block(rec: dict[str, Any], sim_score: float) -> dict[str, Any]:
     }
 
 
+def _spatial_breakdown(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    counts = Counter(r.get("spatial_mode") or r.get("ear_side", "unknown") for r in records)
+    total = max(len(records), 1)
+    return [
+        {
+            "mode": mode,
+            "zh_name": SPATIAL_ZH_MAP.get(mode, mode),
+            "count": cnt,
+            "pct": round(100.0 * cnt / total, 1),
+        }
+        for mode, cnt in counts.most_common()
+    ]
+
+
 def _describe_cluster_acoustics(
     records: list[dict[str, Any]],
     whisper_z: float | None = None,
     moan_z: float | None = None,
 ) -> str:
+    sp_top = _spatial_breakdown(records)
+    sp_str = "/".join(f"{s['zh_name']}{s['pct']:.0f}%" for s in sp_top[:2])
     wet_med = float(np.median([r["wet_saliva_db"] for r in records]))
     sub_med = float(np.median([r["sub_pressure_db"] for r in records]))
     dry_med = float(np.median([r["dry_friction_db"] for r in records]))
     rate_med = float(np.median([r["onset_rate_hz"] for r in records]))
     ild_med = float(np.median([r["abs_ild_mean_db"] for r in records]))
-    corr_med = float(np.median([r["lr_corr"] for r in records]))
+    env_corr_med = float(np.median([r.get("env_lr_corr", r.get("lr_corr", 0.0)) for r in records]))
+    voicing_med = float(np.median([r.get("voicing_p85", 0.0) for r in records]))
     speech_pct = 100.0 * float(
         np.mean(
             [
@@ -663,11 +886,13 @@ def _describe_cluster_acoustics(
         )
     )
     parts = [
+        f"空間 {sp_str}",
         f"口水濕度 {wet_med:+.1f}dB",
         f"低頻耳壓 {sub_med:+.1f}dB",
         f"高頻乾摩擦 {dry_med:+.1f}dB",
         f"節奏 {rate_med:.2f}Hz",
-        f"左右偏置 |ILD| {ild_med:.1f}dB (L/R相干 {corr_med:+.2f})",
+        f"|ILD| {ild_med:.1f}dB (包絡相關 {env_corr_med:+.2f})",
+        f"語音帶諧波p85 {voicing_med:.2f}",
         f"VAD人聲檢出 {speech_pct:.0f}%",
     ]
     if whisper_z is not None or moan_z is not None:
@@ -675,6 +900,211 @@ def _describe_cluster_acoustics(
         mz = moan_z if moan_z is not None else 0.0
         parts.append(f"CLAP人聲傾向(耳語{wz:+.1f}σ/嬌喘{mz:+.1f}σ)")
     return "｜".join(parts)
+
+
+def _build_feature_matrix(
+    u_clap: np.ndarray,
+    dsp_mat: np.ndarray,
+    dsp_mean: np.ndarray | None = None,
+    dsp_std: np.ndarray | None = None,
+    dsp_scale: float = 0.15,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if dsp_mean is None:
+        dsp_mean = np.mean(dsp_mat, axis=0, keepdims=True)
+    if dsp_std is None:
+        dsp_std = np.maximum(np.std(dsp_mat, axis=0, keepdims=True), 1e-6)
+    dsp_z = np.clip((dsp_mat - dsp_mean) / np.maximum(dsp_std, 1e-6), -3.5, 3.5)
+    x_mat = np.concatenate([u_clap, dsp_scale * dsp_z], axis=1)
+    return x_mat, dsp_mean, dsp_std
+
+
+def _fit_ovr_logreg(
+    x_tr: np.ndarray,
+    y_tr: np.ndarray,
+    reg_c: float = 4.0,
+) -> tuple[np.ndarray, float]:
+    """Fit balanced L2-regularized binary logistic regression via L-BFGS-B."""
+    n = max(len(y_tr), 1)
+    n_pos = max(float(np.sum(y_tr == 1)), 1.0)
+    n_neg = max(float(np.sum(y_tr == 0)), 1.0)
+    w_pos = min(math.sqrt(n_neg / n_pos), 3.0) if n_pos < n_neg else 1.0
+    sw = np.where(y_tr == 1, w_pos, 1.0)
+    lam = 1.0 / max(reg_c, 1e-4)
+
+    def _loss_grad(params: np.ndarray) -> tuple[float, np.ndarray]:
+        w = params[:-1]
+        b = params[-1]
+        z = np.clip(x_tr @ w + b, -30.0, 30.0)
+        p = 1.0 / (1.0 + np.exp(-z))
+        loss = float(np.mean(sw * (np.logaddexp(0.0, z) - y_tr * z)) + 0.5 * lam * np.dot(w, w) / n)
+        diff = sw * (p - y_tr) / n
+        gw = x_tr.T @ diff + (lam / n) * w
+        gb = float(np.sum(diff))
+        return loss, np.append(gw, gb)
+
+    init = np.zeros(x_tr.shape[1] + 1, dtype=np.float64)
+    res = minimize(_loss_grad, init, jac=True, method="L-BFGS-B", options={"maxiter": 150})
+    return res.x[:-1].astype(np.float64), float(res.x[-1])
+
+
+def _predict_logreg_probs(
+    x_mat: np.ndarray,
+    weights: np.ndarray,
+    biases: np.ndarray,
+) -> np.ndarray:
+    logits = np.clip(x_mat @ weights.T + biases[None, :], -30.0, 30.0)
+    return 1.0 / (1.0 + np.exp(-logits))
+
+
+def _roc_auc_score(y_true: np.ndarray, y_score: np.ndarray) -> float:
+    n_pos = int(np.sum(y_true == 1))
+    n_neg = int(np.sum(y_true == 0))
+    if n_pos == 0 or n_neg == 0:
+        return 0.0
+    ranks = rankdata(y_score, method="average")
+    r_pos = float(np.sum(ranks[y_true == 1]))
+    return float((r_pos - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
+
+
+def _binary_metrics(y_true: np.ndarray, y_prob: np.ndarray, thr: float = 0.5) -> dict[str, float]:
+    pred = (y_prob >= thr).astype(np.float64)
+    tp = float(np.sum((pred == 1.0) & (y_true == 1.0)))
+    fp = float(np.sum((pred == 1.0) & (y_true == 0.0)))
+    fn = float(np.sum((pred == 0.0) & (y_true == 1.0)))
+    prec = tp / max(tp + fp, 1e-9)
+    rec = tp / max(tp + fn, 1e-9)
+    f1 = 2.0 * prec * rec / max(prec + rec, 1e-9)
+    auc = _roc_auc_score(y_true, y_prob)
+    return {
+        "f1": round(f1, 4),
+        "precision": round(prec, 4),
+        "recall": round(rec, 4),
+        "auc": round(auc, 4),
+    }
+
+
+def _balanced_group_folds(
+    groups: np.ndarray,
+    y: np.ndarray,
+    max_folds: int = 5,
+) -> tuple[np.ndarray | None, int]:
+    """Assign entire source_file groups into folds without splitting a single video."""
+    vid_pos_counts: Counter[str] = Counter()
+    vid_tot_counts: Counter[str] = Counter()
+    for g, yi in zip(groups, y):
+        gs = str(g)
+        vid_tot_counts[gs] += 1
+        if yi >= 0.5:
+            vid_pos_counts[gs] += 1
+
+    pos_vids = [v for v, cnt in vid_pos_counts.most_common() if cnt > 0]
+    n_pos_vids = len(pos_vids)
+    if n_pos_vids < 3:
+        return None, n_pos_vids
+
+    k_folds = min(max_folds, n_pos_vids)
+    pos_load = [0] * k_folds
+    tot_load = [0] * k_folds
+    vid_to_fold: dict[str, int] = {}
+
+    for v in pos_vids:
+        f = min(range(k_folds), key=lambda idx: (pos_load[idx], tot_load[idx]))
+        vid_to_fold[v] = f
+        pos_load[f] += vid_pos_counts[v]
+        tot_load[f] += vid_tot_counts[v]
+
+    neg_vids = [v for v, _ in vid_tot_counts.most_common() if v not in vid_to_fold]
+    for v in neg_vids:
+        f = min(range(k_folds), key=lambda idx: tot_load[idx])
+        vid_to_fold[v] = f
+        tot_load[f] += vid_tot_counts[v]
+
+    fold_ids = np.array([vid_to_fold[str(g)] for g in groups], dtype=np.int32)
+    return fold_ids, n_pos_vids
+
+
+def _stratified_folds(y: np.ndarray, n_folds: int = 5, seed: int = 42) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    pos_idx = np.where(y >= 0.5)[0].copy()
+    neg_idx = np.where(y < 0.5)[0].copy()
+    rng.shuffle(pos_idx)
+    rng.shuffle(neg_idx)
+    fold_ids = np.zeros(len(y), dtype=np.int32)
+    for k, sub in enumerate(np.array_split(pos_idx, n_folds)):
+        fold_ids[sub] = k
+    for k, sub in enumerate(np.array_split(neg_idx, n_folds)):
+        fold_ids[sub] = k
+    return fold_ids
+
+
+def _load_multilabel_model(model_path: Path) -> dict[str, Any] | None:
+    if not model_path.exists():
+        return None
+    npz = np.load(str(model_path), allow_pickle=False)
+    return {
+        "tag_names": [str(x) for x in npz["tag_names"]],
+        "tag_axes": [str(x) for x in npz["tag_axes"]],
+        "weights": npz["weights"].astype(np.float64),
+        "biases": npz["biases"].astype(np.float64),
+        "dsp_mean": npz["dsp_mean"].astype(np.float64),
+        "dsp_std": npz["dsp_std"].astype(np.float64),
+        "dsp_keys": [str(x) for x in npz["dsp_keys"]],
+        "dsp_scale": float(npz["dsp_scale"][0]) if "dsp_scale" in npz else 0.15,
+    }
+
+
+def _predict_with_model(
+    model: dict[str, Any],
+    u_clap: np.ndarray,
+    rows: list[dict[str, Any]],
+) -> np.ndarray:
+    dsp_mat = np.array(
+        [[float(r.get(k, 0.0)) for k in model["dsp_keys"]] for r in rows],
+        dtype=np.float64,
+    )
+    x_mat, _, _ = _build_feature_matrix(
+        u_clap,
+        dsp_mat,
+        dsp_mean=model["dsp_mean"],
+        dsp_std=model["dsp_std"],
+        dsp_scale=model["dsp_scale"],
+    )
+    return _predict_logreg_probs(x_mat, model["weights"], model["biases"])
+
+
+def _format_clip_axis_preds(
+    p_vec: np.ndarray,
+    tag_names: list[str],
+    tag_axes: list[str],
+) -> dict[str, dict[str, float]]:
+    preds: dict[str, dict[str, float]] = {"vocals": {}, "actions": {}, "attributes": {}}
+    for ti, (tname, tax) in enumerate(zip(tag_names, tag_axes)):
+        pct = round(float(p_vec[ti] * 100.0), 1)
+        if tax == "vocals" or pct >= 5.0:
+            preds[tax][tname] = pct
+    return preds
+
+
+def _summarize_axis_probs(
+    mean_probs: np.ndarray,
+    tag_names: list[str],
+    tag_axes: list[str],
+    target_axis: str,
+    min_pct: float = 0.0,
+    top_n: int = 8,
+) -> list[dict[str, Any]]:
+    items = [
+        {"tag": t, "prob_pct": round(float(mean_probs[i] * 100.0), 1)}
+        for i, (t, ax) in enumerate(zip(tag_names, tag_axes))
+        if ax == target_axis
+    ]
+    items.sort(key=lambda d: d["prob_pct"], reverse=True)
+    if min_pct > 0.0:
+        filtered = [d for d in items if d["prob_pct"] >= min_pct]
+        if filtered:
+            return filtered[:top_n]
+        return items[: min(3, len(items))]
+    return items[:top_n]
 
 
 def run_cluster(
@@ -690,7 +1120,7 @@ def run_cluster(
     min_k: int = 0,
     max_k: int = 0,
 ) -> dict[str, Any]:
-    """Cluster CLAP+DSP vectors, compute Top-5 probabilities, and export medoid review sheet."""
+    """Cluster CLAP+DSP vectors, score multi-axis probabilities, and export medoid review sheet."""
     feat_path = lib_dir / "acoustic_features.jsonl"
     clap_npz_path = lib_dir / "clap_embeddings.npz"
     if not feat_path.exists() or not clap_npz_path.exists():
@@ -712,7 +1142,6 @@ def run_cluster(
     whisper_cat_idx = cat_ids.index("whispering_talking") if "whispering_talking" in cat_ids else None
     moan_cat_idx = cat_ids.index("moaning_panting_vocal") if "moaning_panting_vocal" in cat_ids else None
 
-    # Align order strictly between acoustic_features and clap_embeddings
     aligned_rows: list[dict[str, Any]] = []
     aligned_clap_idx: list[int] = []
     for i, fname in enumerate(clap_files):
@@ -730,15 +1159,20 @@ def run_cluster(
     dsp_mu = np.mean(dsp_mat, axis=0, keepdims=True)
     dsp_sd = np.maximum(np.std(dsp_mat, axis=0, keepdims=True), 1e-6)
     dsp_z = np.clip((dsp_mat - dsp_mu) / dsp_sd, -3.5, 3.5)
-    vad_col = DSP_FEATURE_KEYS.index("vad_speech_ratio")
-    dsp_z[:, vad_col] *= 1.5
+    for col_name in ("vad_speech_ratio", "voicing_p85", "env_lr_corr"):
+        if col_name in DSP_FEATURE_KEYS:
+            dsp_z[:, DSP_FEATURE_KEYS.index(col_name)] *= 1.25
     u_dsp = _row_normalize(dsp_z)
 
     v_hybrid = _row_normalize(np.concatenate([1.0 * u_clap, 0.50 * u_dsp], axis=1))
     n_total = len(aligned_rows)
 
-    # Load confirmed prototype memory for optional auto-assignment and cluster recall cues
     mem_base = memory_dir or lib_dir
+    clf_npz_path = mem_base / "multilabel_classifier.npz"
+    ml_model = _load_multilabel_model(clf_npz_path) if clf_npz_path.exists() else None
+    clf_probs = _predict_with_model(ml_model, u_clap, aligned_rows) if ml_model is not None else None
+
+    # Only fall back to legacy prototypes if v2 multi-label model does not exist AND never load glued compound labels
     mem_json_path = mem_base / "taxonomy_memory.json"
     proto_npz_path = mem_base / "prototypes.npz"
     assigned_known: dict[int, tuple[str, float]] = {}
@@ -747,11 +1181,13 @@ def run_cluster(
     proto_centered = np.zeros((0, u_clap.shape[1]), dtype=np.float64)
     proto_anchor = np.zeros(u_clap.shape[1], dtype=np.float64)
 
-    if mem_json_path.exists() and proto_npz_path.exists():
+    if ml_model is None and mem_json_path.exists() and proto_npz_path.exists():
         proto_npz = np.load(str(proto_npz_path), allow_pickle=False)
-        proto_labels = [str(x) for x in proto_npz["label_names"]]
-        if len(proto_labels) > 0:
-            proto_clap = _row_normalize(proto_npz["proto_clap"].astype(np.float64))
+        raw_labels = [str(x) for x in proto_npz["label_names"]]
+        keep_mask = [("＋" not in lbl and "+" not in lbl) for lbl in raw_labels]
+        if any(keep_mask):
+            proto_labels = [lbl for lbl, k_ok in zip(raw_labels, keep_mask) if k_ok]
+            proto_clap = _row_normalize(proto_npz["proto_clap"][keep_mask].astype(np.float64))
             proto_anchor = 0.5 * np.mean(u_clap, axis=0) + 0.5 * np.mean(proto_clap, axis=0)
             proto_centered = _row_normalize(proto_clap - proto_anchor[None, :])
             if known_thr <= 1.0:
@@ -763,8 +1199,9 @@ def run_cluster(
                         assigned_known[idx] = (proto_labels[int(best_idx[idx])], float(best_sim[idx]))
 
     novel_indices = [i for i in range(n_total) if i not in assigned_known]
+    ml_tag_cnt = len(ml_model["tag_names"]) if ml_model is not None else len(proto_labels)
     console.print(
-        f"總片段：{n_total} 段｜已知原型數：{len(proto_labels)}｜自動歸檔：{len(assigned_known)} 段｜待分群確認：{len(novel_indices)} 段"
+        f"總片段：{n_total} 段｜已知獨立標籤數：{ml_tag_cnt}｜待分群確認：{len(novel_indices)} 段"
     )
 
     samples_dir = lib_dir / "review_samples"
@@ -813,7 +1250,6 @@ def run_cluster(
         n_clusters = int(np.max(best_labels)) + 1
         chosen_k_eff = n_clusters
 
-        # Debias CLAP zero-shot text-prompt baseline shifts across the full corpus
         cos_all = u_clap @ text_embeds.T
         cos_mean = np.mean(cos_all, axis=0)
         cos_std = np.maximum(np.std(cos_all, axis=0), 1e-4)
@@ -825,7 +1261,6 @@ def run_cluster(
             c_rows = [aligned_rows[g] for g in global_idxs]
             total_dur_sec = sum(float(r.get("duration_sec", 0.0)) for r in c_rows)
 
-            # Zero-shot Top-5 probability from debiased cluster mean CLAP embedding
             mu_clap = np.mean(u_clap_novel[local_pos], axis=0)
             mu_clap = mu_clap / max(float(np.linalg.norm(mu_clap)), 1e-12)
             cos_scores = mu_clap @ text_embeds.T
@@ -850,7 +1285,15 @@ def run_cluster(
             whisper_z = round(float(z_scores[whisper_cat_idx]), 2) if (whisper_cat_idx is not None and n_total >= 30) else None
             moan_z = round(float(z_scores[moan_cat_idx]), 2) if (moan_cat_idx is not None and n_total >= 30) else None
 
-            # Centered prototype memory recall (Top-2 closest confirmed categories)
+            pred_vocals: list[dict[str, Any]] = []
+            pred_actions: list[dict[str, Any]] = []
+            pred_attributes: list[dict[str, Any]] = []
+            if ml_model is not None and clf_probs is not None:
+                mean_p = np.mean(clf_probs[global_idxs], axis=0)
+                pred_vocals = _summarize_axis_probs(mean_p, ml_model["tag_names"], ml_model["tag_axes"], "vocals", min_pct=0.0, top_n=6)
+                pred_actions = _summarize_axis_probs(mean_p, ml_model["tag_names"], ml_model["tag_axes"], "actions", min_pct=10.0, top_n=6)
+                pred_attributes = _summarize_axis_probs(mean_p, ml_model["tag_names"], ml_model["tag_axes"], "attributes", min_pct=15.0, top_n=6)
+
             memory_matches: list[dict[str, Any]] = []
             if len(proto_labels) > 0:
                 mu_diff = mu_clap - proto_anchor
@@ -867,12 +1310,10 @@ def run_cluster(
                         }
                     )
 
-            # Hybrid centroid similarity to rank medoids strictly <= 30s
             mu_hyb = np.mean(v_novel[local_pos], axis=0)
             mu_hyb = mu_hyb / max(float(np.linalg.norm(mu_hyb)), 1e-12)
             sims = v_novel[local_pos] @ mu_hyb
 
-            # Prefer 10s-26s, strictly <= 30s
             scored_members: list[tuple[int, float, float]] = []
             for p_idx, g_idx in enumerate(global_idxs):
                 dur = float(aligned_rows[g_idx].get("duration_sec", 0.0))
@@ -896,7 +1337,6 @@ def run_cluster(
                 shutil.copy2(src_flac, rep_sample_path)
             rep1["local_sample_path"] = str(rep_sample_path.resolve())
 
-            # Pick secondary representative from a different source video when available
             rep2: dict[str, Any] | None = None
             rep1_mid = int(rep1_rec.get("msg_id", 0) or 0)
             for g_idx, _, raw_sim in scored_members[1:]:
@@ -922,6 +1362,10 @@ def run_cluster(
                     "clip_count": len(c_rows),
                     "total_sec": round(total_dur_sec, 1),
                     "total_min": round(total_dur_sec / 60.0, 2),
+                    "spatial_breakdown": _spatial_breakdown(c_rows),
+                    "pred_vocals": pred_vocals,
+                    "pred_actions": pred_actions,
+                    "pred_attributes": pred_attributes,
                     "top5": top5,
                     "memory_matches": memory_matches,
                     "acoustics_desc": acoustics_desc,
@@ -957,7 +1401,6 @@ def run_cluster(
                 }
             )
 
-    # Write master_index.jsonl combining cluster_id + top3 guesses + known labels
     cluster_by_file: dict[str, dict[str, Any]] = {}
     for cl in review_clusters:
         for fn in cl["member_files"]:
@@ -968,6 +1411,12 @@ def run_cluster(
         fn = rec["file_name"]
         cl_info = cluster_by_file.get(fn)
         known_info = assigned_known.get(g_idx)
+        clip_preds = (
+            _format_clip_axis_preds(clf_probs[g_idx], ml_model["tag_names"], ml_model["tag_axes"])
+            if (ml_model is not None and clf_probs is not None)
+            else {"vocals": {}, "actions": {}, "attributes": {}}
+        )
+
         master_rows.append(
             {
                 **rec,
@@ -975,6 +1424,9 @@ def run_cluster(
                 "confirmed_label": known_info[0] if known_info else "",
                 "confirmed_sim": round(known_info[1], 4) if known_info else None,
                 "label_source": "prototype_auto" if known_info else "pending_human_review",
+                "pred_vocals": clip_preds["vocals"],
+                "pred_actions": clip_preds["actions"],
+                "pred_attributes": clip_preds["attributes"],
                 "cluster_top3_guess": cl_info["top5"][:3] if cl_info else [],
             }
         )
@@ -998,23 +1450,28 @@ def run_cluster(
         encoding="utf-8",
     )
 
-    # Render clean Traditional Chinese Markdown review sheet
     _write_review_markdown(out_md, review_queue, prefix=prefix)
 
     tbl = Table(title=f"聲音聚類完成：{chosen_k_eff} 群（Silhouette={best_sil:.4f}）")
     tbl.add_column("群組", style="bold cyan")
     tbl.add_column("片段數", justify="right")
     tbl.add_column("時長", justify="right")
-    tbl.add_column("Top-1 猜測 (機率)", style="green")
+    tbl.add_column("多標籤預測 / 參考", style="green")
     tbl.add_column("主要來源 msg_id 與代表時間段")
     for cl in review_clusters:
         r1 = cl["rep_primary"]
-        t1 = cl["top5"][0]
+        if cl.get("pred_actions") or cl.get("pred_vocals"):
+            v_str = cl["pred_vocals"][0]["tag"] if cl.get("pred_vocals") else ""
+            a_str = ",".join(a["tag"] for a in cl.get("pred_actions", [])[:2])
+            guess_str = f"[{v_str}] {a_str}".strip()
+        else:
+            t1 = cl["top5"][0]
+            guess_str = f"{t1['zh_name']} ({t1['prob_pct']:.1f}%)"
         tbl.add_row(
             cl["cluster_id"],
             str(cl["clip_count"]),
             f"{cl['total_min']:.1f} 分",
-            f"{t1['zh_name']} ({t1['prob_pct']:.1f}%)",
+            guess_str,
             f"msg={r1['msg_id']} @ {r1['timestamp']}",
         )
     console.print(tbl)
@@ -1025,13 +1482,13 @@ def run_cluster(
 
 def _write_review_markdown(out_md: Path, rq: dict[str, Any], prefix: str = "C") -> None:
     out_md.parent.mkdir(parents=True, exist_ok=True)
-    round_tag = "Round 2" if prefix.startswith("R2") else "Round 1"
+    round_tag = "Round 2" if prefix.startswith("R2") else ("Round 3" if prefix.startswith("R3") else "Round 1")
     lines: list[str] = [
-        f"# ASMR_Lab 主動學習分類審核單（{round_tag}）",
+        f"# ASMR_Lab 主動學習多軸分類審核單（{round_tag}）",
         "",
-        f"- **總掃描片段**：`{rq['total_clips']}` 段（已自動匹配已知原型：`{rq['auto_assigned_known']}` 段；本次待確認分群：`{rq['clustered_novel']}` 段）",
-        f"- **分群數量**：`{rq['num_clusters']}` 群（`LAION-CLAP` 512 維語意向量 ＋ 14 維物理聲學特徵混合聚類；Cosine Silhouette = `{rq['cosine_silhouette']}`）",
-        f"- **回覆格式範例**：直接在聊天室回覆例如 `{prefix}01=純濕舔耳, {prefix}02=掏耳乾摩擦`；若某一群裡面混了兩種明顯不同動作，請告訴我「需再細分」即可。",
+        f"- **總掃描片段**：`{rq['total_clips']}` 段（待確認分群：`{rq['clustered_novel']}` 段）",
+        f"- **分群數量**：`{rq['num_clusters']}` 群（`LAION-CLAP` 512 維語意向量 ＋ 22 維物理聲學與語音諧波特徵；Cosine Silhouette = `{rq['cosine_silhouette']}`）",
+        f"- **回覆格式**：請依【空間 / 人聲 / 原子動作 / 強度】分開回覆，例如 `{prefix}01：雙耳同時、無說話、深舔、中高速`；若單群混雜多動作請註明「需細分」。",
         "",
         "---",
         "",
@@ -1043,18 +1500,31 @@ def _write_review_markdown(out_md: Path, rq: dict[str, Any], prefix: str = "C") 
         sample_uri = Path(r1["local_sample_path"]).as_posix()
         lines.append(f"## {cid}（{cl['clip_count']} 段／共 {cl['total_min']:.1f} 分鐘）")
         lines.append("")
+        sp_list = cl.get("spatial_breakdown") or []
+        if sp_list:
+            sp_str = " ｜ ".join(f"{s['zh_name']} `{s['pct']:.1f}%`" for s in sp_list[:3])
+            lines.append(f"- **雙耳空間分佈**：{sp_str}")
+        if cl.get("pred_vocals"):
+            pv_str = " ｜ ".join(f"**{d['tag']} `{d['prob_pct']:.1f}%`**" for d in cl["pred_vocals"])
+            lines.append(f"- **多標籤人聲機率（獨立）**：{pv_str}")
+        if cl.get("pred_actions"):
+            pa_str = " ｜ ".join(f"**{d['tag']} `{d['prob_pct']:.1f}%`**" for d in cl["pred_actions"])
+            lines.append(f"- **多標籤原子動作（獨立）**：{pa_str}")
+        if cl.get("pred_attributes"):
+            pat_str = " ｜ ".join(f"{d['tag']} `{d['prob_pct']:.1f}%`" for d in cl["pred_attributes"])
+            lines.append(f"- **多標籤強度／風格屬性**：{pat_str}")
         top5_str = " ｜ ".join(
-            f"**{i}. {t['zh_name']} `{t['prob_pct']:.1f}%`**"
+            f"{i}. {t['zh_name']} `{t['prob_pct']:.1f}%`"
             for i, t in enumerate(cl["top5"], start=1)
         )
-        lines.append(f"- **猜測機率前 5 名**：{top5_str}")
+        lines.append(f"- **Zero-shot CLAP 前 5 名（未知新音效參考）**：{top5_str}")
         mem_matches = cl.get("memory_matches") or []
         if mem_matches:
             mem_str = " ｜ ".join(
                 f"{m['label']} (去均值餘弦 `{m['centered_cos']:+.3f}`)" for m in mem_matches
             )
-            lines.append(f"- **已知記憶召回最接近**：{mem_str}")
-        lines.append(f"- **聲學特徵指紋**：{cl['acoustics_desc']}")
+            lines.append(f"- **已知記憶原型參考**：{mem_str}")
+        lines.append(f"- **22 維聲學特徵指紋**：{cl['acoustics_desc']}")
         if cl["whisper_samples"]:
             lines.append(f"- **Whisper 聽寫樣本**：`{'` / `'.join(cl['whisper_samples'])}`")
         if r1["telegram_url"]:
@@ -1116,7 +1586,13 @@ def run_apply_labels(
     labels_map: dict[str, dict[str, Any]],
     special_notes: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Persist human-confirmed cluster labels into incremental CLAP+DSP prototype memory."""
+    """Legacy cluster helper (rejects glued compound strings; prefer train-multilabel)."""
+    for cid, meta_lbl in labels_map.items():
+        lbl = meta_lbl.get("label", "")
+        if "＋" in lbl or "+" in lbl:
+            raise ValueError(
+                f"{cid} 標籤 '{lbl}' 含複合連接符；請改用 human_annotations_v2.json 搭配 train-multilabel 拆為獨立多標籤。"
+            )
     rq_path = lib_dir / "review_queue.json"
     feat_path = lib_dir / "acoustic_features.jsonl"
     clap_npz_path = lib_dir / "clap_embeddings.npz"
@@ -1216,7 +1692,6 @@ def run_apply_labels(
         existing_notes = list(memory.get("special_notes") or [])
         memory["special_notes"] = list(dict.fromkeys(existing_notes + special_notes))
 
-    # Save prototypes.npz & taxonomy_memory.json
     sorted_labels = sorted(existing_proto_clap.keys())
     if sorted_labels:
         np.savez(
@@ -1227,7 +1702,6 @@ def run_apply_labels(
         )
     mem_json_path.write_text(json.dumps(memory, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Update master_index.jsonl
     master_path = lib_dir / "master_index.jsonl"
     if master_path.exists():
         m_rows = [
@@ -1246,16 +1720,398 @@ def run_apply_labels(
         )
 
     console.print(
-        f"[green]已將 {len(file_to_confirmed)} 段人工確認標籤寫入永久原型庫 -> {mem_json_path.resolve()}[/green]"
+        f"[green]已將 {len(file_to_confirmed)} 段人工確認標籤寫入原型庫 -> {mem_json_path.resolve()}[/green]"
     )
     return {"labeled_clips": len(file_to_confirmed), "total_categories": len(sorted_labels)}
 
 
+def _validate_atomic_annotations(raw_ann: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    clusters = raw_ann.get("clusters") or {}
+    validated: dict[str, dict[str, Any]] = {}
+    for cid_raw, entry in clusters.items():
+        cid = str(cid_raw).strip().upper()
+        norm_entry: dict[str, Any] = {
+            "vocals": [],
+            "actions": [],
+            "attributes": [],
+            "mixed_cluster": bool(entry.get("mixed_cluster", False)),
+            "notes": str(entry.get("notes", "")).strip(),
+        }
+        for axis in ("vocals", "actions", "attributes"):
+            tags = [str(t).strip() for t in (entry.get(axis) or []) if str(t).strip()]
+            for tag in tags:
+                if "＋" in tag or "+" in tag:
+                    raise ValueError(f"群組 {cid} ({axis}) 包含未拆解複合標籤：'{tag}'")
+            norm_entry[axis] = list(dict.fromkeys(tags))
+        validated[cid] = norm_entry
+    return validated
+
+
+def run_train_multilabel(
+    round_dirs: list[Path],
+    annotations_path: Path,
+    out_dir: Path,
+    min_tag_clips: int = 10,
+    reg_c: float = 4.0,
+) -> dict[str, Any]:
+    """Train orthogonal multi-axis One-vs-Rest classifier across rounds and score unified index."""
+    if not annotations_path.exists():
+        raise FileNotFoundError(f"找不到標註檔案：{annotations_path}")
+
+    raw_ann = json.loads(annotations_path.read_text(encoding="utf-8"))
+    ann_clusters = _validate_atomic_annotations(raw_ann)
+    special_notes = [str(x) for x in (raw_ann.get("special_notes") or []) if str(x).strip()]
+
+    all_rows: list[dict[str, Any]] = []
+    all_clap: list[np.ndarray] = []
+    cluster_refs: dict[str, list[str]] = defaultdict(list)
+
+    for r_idx, rdir in enumerate(round_dirs, start=1):
+        round_id = f"round_{r_idx}"
+        rq_path = rdir / "review_queue.json"
+        feat_path = rdir / "acoustic_features.jsonl"
+        clap_npz_path = rdir / "clap_embeddings.npz"
+        if not rq_path.exists() or not feat_path.exists() or not clap_npz_path.exists():
+            raise FileNotFoundError(f"回合目錄 {rdir} 缺少必要檔案 (review_queue / acoustic_features / clap_embeddings)")
+
+        rq = json.loads(rq_path.read_text(encoding="utf-8"))
+        file_to_cid: dict[str, str] = {}
+        for cl in rq.get("clusters", []):
+            cid = str(cl["cluster_id"]).strip().upper()
+            r1 = cl.get("rep_primary") or {}
+            ref = f"{r1.get('telegram_url', '')} @ {r1.get('timestamp', '')}".strip(" @")
+            if ref:
+                cluster_refs[cid].append(ref)
+            for fn in cl.get("member_files", []):
+                file_to_cid[fn] = cid
+
+        feat_by_name = {
+            r["file_name"]: r
+            for r in (
+                json.loads(line)
+                for line in feat_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            )
+        }
+        clap_data = np.load(str(clap_npz_path), allow_pickle=False)
+        clap_files = [str(x) for x in clap_data["file_names"]]
+        audio_embeds = _row_normalize(clap_data["audio_embeds"].astype(np.float64))
+
+        for i, fname in enumerate(clap_files):
+            rec = feat_by_name.get(fname)
+            if rec is None:
+                continue
+            cid = file_to_cid.get(fname, "")
+            ann = ann_clusters.get(cid)
+            all_rows.append(
+                {
+                    **rec,
+                    "round_id": round_id,
+                    "cluster_id": cid,
+                    "human_vocals": ann["vocals"] if ann else [],
+                    "human_actions": ann["actions"] if ann else [],
+                    "human_attributes": ann["attributes"] if ann else [],
+                    "mixed_cluster": ann["mixed_cluster"] if ann else False,
+                    "is_labeled": ann is not None,
+                    "label_source": (
+                        "human_mixed_cluster"
+                        if (ann is not None and ann["mixed_cluster"])
+                        else ("human_cluster_multilabel" if ann is not None else "unlabeled_pending")
+                    ),
+                }
+            )
+            all_clap.append(audio_embeds[i])
+
+    if not all_rows:
+        raise RuntimeError("無任何可用片段！")
+
+    n_total = len(all_rows)
+    u_clap_all = np.stack(all_clap, axis=0)
+    dsp_all = np.array(
+        [[float(r.get(k, 0.0)) for k in DSP_FEATURE_KEYS] for r in all_rows],
+        dtype=np.float64,
+    )
+    train_mask = np.array(
+        [bool(r["is_labeled"] and not r["mixed_cluster"]) for r in all_rows],
+        dtype=bool,
+    )
+    train_indices = np.where(train_mask)[0]
+    if len(train_indices) < 20:
+        raise RuntimeError("非混合已標記訓練樣本不足 20 段，無法訓練多標籤分類器。")
+
+    u_clap_tr = u_clap_all[train_indices]
+    dsp_tr = dsp_all[train_indices]
+    groups_tr = np.array([str(all_rows[int(idx)].get("source_file", "")) for idx in train_indices])
+
+    # Collect unique (axis, tag) pairs with >= min_tag_clips positives
+    axis_order = ("vocals", "actions", "attributes")
+    tag_specs: list[tuple[str, str]] = []
+    seen_tags: set[str] = set()
+    for axis in axis_order:
+        axis_key = f"human_{axis}"
+        counts: Counter[str] = Counter()
+        for idx in train_indices:
+            for t in all_rows[int(idx)][axis_key]:
+                counts[t] += 1
+        for tag, cnt in counts.most_common():
+            if cnt >= min_tag_clips and tag not in seen_tags:
+                tag_specs.append((axis, tag))
+                seen_tags.add(tag)
+
+    dsp_scale = 0.15
+    x_tr_full, global_dsp_mu, global_dsp_sd = _build_feature_matrix(u_clap_tr, dsp_tr, dsp_scale=dsp_scale)
+    weights: list[np.ndarray] = []
+    biases: list[float] = []
+    tag_memories: dict[str, Any] = {}
+
+    cv_table = Table(title=f"獨立多標籤分類器 5 折交叉驗證（乾淨訓練池 {len(train_indices)}/{n_total} 段）")
+    cv_table.add_column("軸向", style="magenta")
+    cv_table.add_column("獨立原子標籤", style="bold cyan")
+    cv_table.add_column("正樣本/影片數", justify="right")
+    cv_table.add_column("5-Fold F1 / AUC", style="green", justify="right")
+    cv_table.add_column("未見影片 GroupKFold F1 / AUC", style="yellow", justify="right")
+
+    for axis, tag in tag_specs:
+        axis_key = f"human_{axis}"
+        y = np.array(
+            [1.0 if tag in all_rows[int(idx)][axis_key] else 0.0 for idx in train_indices],
+            dtype=np.float64,
+        )
+        pos_mask = y >= 0.5
+        n_pos = int(np.sum(pos_mask))
+        pos_vids = sorted({str(groups_tr[j]) for j in np.where(pos_mask)[0]})
+        n_pos_vids = len(pos_vids)
+
+        # 1) Leak-free Stratified 5-Fold CV
+        st_folds = _stratified_folds(y, n_folds=5, seed=42)
+        st_oof = np.zeros(len(train_indices), dtype=np.float64)
+        for fk in range(5):
+            va_m = st_folds == fk
+            tr_m = ~va_m
+            x_f_tr, mu_f, sd_f = _build_feature_matrix(u_clap_tr[tr_m], dsp_tr[tr_m], dsp_scale=dsp_scale)
+            x_f_va, _, _ = _build_feature_matrix(u_clap_tr[va_m], dsp_tr[va_m], dsp_mean=mu_f, dsp_std=sd_f, dsp_scale=dsp_scale)
+            wf, bf = _fit_ovr_logreg(x_f_tr, y[tr_m], reg_c=reg_c)
+            st_oof[va_m] = _predict_logreg_probs(x_f_va, wf[None, :], np.array([bf]))[:, 0]
+        st_metrics = _binary_metrics(y, st_oof, thr=0.5)
+
+        # 2) Leak-free Unseen-Video GroupKFold CV
+        grp_folds, _ = _balanced_group_folds(groups_tr, y, max_folds=5)
+        grp_metrics: dict[str, Any] | None = None
+        if grp_folds is not None:
+            n_gfolds = int(np.max(grp_folds)) + 1
+            grp_oof = np.zeros(len(train_indices), dtype=np.float64)
+            grp_valid = np.zeros(len(train_indices), dtype=bool)
+            for fk in range(n_gfolds):
+                va_m = grp_folds == fk
+                tr_m = ~va_m
+                if np.sum(y[tr_m] >= 0.5) < 2 or np.sum(y[tr_m] < 0.5) < 2:
+                    continue
+                x_g_tr, mu_g, sd_g = _build_feature_matrix(u_clap_tr[tr_m], dsp_tr[tr_m], dsp_scale=dsp_scale)
+                x_g_va, _, _ = _build_feature_matrix(u_clap_tr[va_m], dsp_tr[va_m], dsp_mean=mu_g, dsp_std=sd_g, dsp_scale=dsp_scale)
+                wg, bg = _fit_ovr_logreg(x_g_tr, y[tr_m], reg_c=reg_c)
+                grp_oof[va_m] = _predict_logreg_probs(x_g_va, wg[None, :], np.array([bg]))[:, 0]
+                grp_valid[va_m] = True
+            if np.any(grp_valid) and np.sum(y[grp_valid] >= 0.5) > 0:
+                grp_metrics = _binary_metrics(y[grp_valid], grp_oof[grp_valid], thr=0.5)
+
+        # 3) Full final weights on all clean training clips
+        w_full, b_full = _fit_ovr_logreg(x_tr_full, y, reg_c=reg_c)
+        weights.append(w_full)
+        biases.append(b_full)
+
+        # Compute DSP centroid & sample refs for inspection
+        dsp_med = np.median(dsp_tr[pos_mask], axis=0)
+        tag_cids = sorted(
+            {
+                all_rows[int(train_indices[j])]["cluster_id"]
+                for j in np.where(pos_mask)[0]
+                if all_rows[int(train_indices[j])]["cluster_id"]
+            }
+        )
+        refs: list[str] = []
+        for cid in tag_cids:
+            refs.extend(cluster_refs.get(cid, []))
+
+        tag_memories[tag] = {
+            "axis": axis,
+            "clip_count": n_pos,
+            "video_count": n_pos_vids,
+            "source_clusters": tag_cids,
+            "stratified_5fold_cv": st_metrics,
+            "unseen_video_group_cv": grp_metrics,
+            "group_cv_note": (
+                f"{min(5, n_pos_vids)}-Fold GroupKFold (按原始影片隔離)"
+                if grp_metrics is not None
+                else f"僅出現於 {n_pos_vids} 支影片，待擴充多創作者樣本再評跨片泛化"
+            ),
+            "dsp_median": {k: round(float(dsp_med[ki]), 3) for ki, k in enumerate(DSP_FEATURE_KEYS)},
+            "sample_refs": list(dict.fromkeys(refs))[:6],
+        }
+
+        grp_str = (
+            f"{grp_metrics['f1']:.3f} / {grp_metrics['auc']:.3f}"
+            if grp_metrics is not None
+            else f"僅 {n_pos_vids} 支影片"
+        )
+        cv_table.add_row(
+            axis,
+            tag,
+            f"{n_pos} / {n_pos_vids}",
+            f"{st_metrics['f1']:.3f} / {st_metrics['auc']:.3f}",
+            grp_str,
+        )
+
+    console.print(cv_table)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Remove stale v1 glued compound prototypes so they can NEVER be recalled again
+    (out_dir / "prototypes.npz").unlink(missing_ok=True)
+    (out_dir / "taxonomy_memory.json").unlink(missing_ok=True)
+
+    tag_names = [t for _, t in tag_specs]
+    tag_axes = [ax for ax, _ in tag_specs]
+    w_mat = np.stack(weights, axis=0).astype(np.float32)
+    b_vec = np.array(biases, dtype=np.float32)
+    model_npz_path = out_dir / "multilabel_classifier.npz"
+    np.savez(
+        str(model_npz_path),
+        tag_names=np.array(tag_names),
+        tag_axes=np.array(tag_axes),
+        weights=w_mat,
+        biases=b_vec,
+        dsp_mean=global_dsp_mu.astype(np.float64),
+        dsp_std=global_dsp_sd.astype(np.float64),
+        dsp_keys=np.array(list(DSP_FEATURE_KEYS)),
+        dsp_scale=np.array([dsp_scale], dtype=np.float64),
+        tag_pos_counts=np.array([tag_memories[t]["clip_count"] for t in tag_names], dtype=np.int32),
+    )
+
+    # Score EVERY clip across all rounds (including R2_C02 mixed & R1_C08 unlabeled)
+    x_all, _, _ = _build_feature_matrix(
+        u_clap_all, dsp_all, dsp_mean=global_dsp_mu, dsp_std=global_dsp_sd, dsp_scale=dsp_scale
+    )
+    all_probs = _predict_logreg_probs(x_all, w_mat.astype(np.float64), b_vec.astype(np.float64))
+
+    unified_rows: list[dict[str, Any]] = []
+    mixed_by_cid: dict[str, list[tuple[dict[str, Any], np.ndarray]]] = defaultdict(list)
+    unlabeled_by_cid: dict[str, list[tuple[dict[str, Any], np.ndarray]]] = defaultdict(list)
+
+    for idx, rec in enumerate(all_rows):
+        p_vec = all_probs[idx]
+        preds = _format_clip_axis_preds(p_vec, tag_names, tag_axes)
+
+        enriched_rec = {
+            **rec,
+            "pred_vocals": preds["vocals"],
+            "pred_actions": preds["actions"],
+            "pred_attributes": preds["attributes"],
+        }
+        unified_rows.append(enriched_rec)
+        if rec["mixed_cluster"]:
+            mixed_by_cid[rec["cluster_id"]].append((enriched_rec, p_vec))
+        elif not rec["is_labeled"] and rec["cluster_id"]:
+            unlabeled_by_cid[rec["cluster_id"]].append((enriched_rec, p_vec))
+
+    idx_out_path = out_dir / "unified_master_index.jsonl"
+    idx_out_path.write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in unified_rows),
+        encoding="utf-8",
+    )
+
+    # Analyze mixed clusters (e.g. R2_C02) and unlabeled clusters (e.g. R1_C08)
+    tag_pos_map = {t: i for i, t in enumerate(tag_names)}
+    mixed_splits: dict[str, Any] = {}
+    for cid, pairs in sorted(mixed_by_cid.items()):
+        i_ear = tag_pos_map.get("掏耳")
+        i_lick = tag_pos_map.get("舔耳")
+        i_whisp = tag_pos_map.get("耳語")
+        buckets: Counter[str] = Counter()
+        bucket_spatial: dict[str, Counter[str]] = defaultdict(Counter)
+        for rec, p_vec in pairs:
+            sp = SPATIAL_ZH_MAP.get(rec.get("spatial_mode") or rec.get("ear_side", ""), "未知")
+            is_ear = (float(p_vec[i_ear]) >= 0.50) if i_ear is not None else False
+            is_lick = (float(p_vec[i_lick]) >= 0.50) if i_lick is not None else False
+            if is_ear and not is_lick:
+                bname = "純掏耳／乾摩擦為主 (掏耳>=50%, 舔耳<50%)"
+            elif is_lick and not is_ear:
+                bname = "偏舔耳／濕磨為主 (舔耳>=50%, 掏耳<50%)"
+            elif is_ear and is_lick:
+                bname = "掏耳與舔耳過渡混合 (>=50% 雙命中)"
+            else:
+                bname = "其他過渡音 (<50%)"
+            if i_whisp is not None and float(p_vec[i_whisp]) >= 0.50:
+                buckets["含耳語偵測 (>=50%)"] += 1
+            buckets[bname] += 1
+            bucket_spatial[bname][sp] += 1
+
+        split_info = {
+            "total_clips": len(pairs),
+            "buckets": {
+                k: {"count": v, "spatial": dict(bucket_spatial[k])}
+                for k, v in buckets.items()
+            },
+        }
+        mixed_splits[cid] = split_info
+        console.print(f"[cyan]混合群自動拆解 {cid}（共 {len(pairs)} 段）：[/cyan]")
+        for bname, cnt in buckets.most_common():
+            sp_desc = "、".join(f"{sk}:{sv}" for sk, sv in bucket_spatial[bname].most_common(3))
+            console.print(f"  - {bname}: {cnt} 段 ({sp_desc})")
+
+    unlabeled_preds: dict[str, Any] = {}
+    for cid, pairs in sorted(unlabeled_by_cid.items()):
+        mean_p = np.mean(np.stack([p for _, p in pairs], axis=0), axis=0)
+        unlabeled_preds[cid] = {
+            "total_clips": len(pairs),
+            "spatial": [
+                {"zh_name": d["zh_name"], "pct": d["pct"]}
+                for d in _spatial_breakdown([r for r, _ in pairs])
+            ],
+            "pred_vocals": _summarize_axis_probs(mean_p, tag_names, tag_axes, "vocals", min_pct=0.0),
+            "pred_actions": _summarize_axis_probs(mean_p, tag_names, tag_axes, "actions", min_pct=10.0),
+            "pred_attributes": _summarize_axis_probs(mean_p, tag_names, tag_axes, "attributes", min_pct=15.0),
+        }
+
+    sp_counts_all = Counter(
+        SPATIAL_ZH_MAP.get(r.get("spatial_mode") or r.get("ear_side", ""), r.get("ear_side", ""))
+        for r in unified_rows
+    )
+    vs_counts_all = Counter(r.get("vocal_side", "none") for r in unified_rows)
+    total_hours = sum(float(r.get("duration_sec", 0.0)) for r in unified_rows) / 3600.0
+
+    mem_v2 = {
+        "version": 2,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "orthogonal_axes": [
+            "spatial_mode (物理雙耳方向：左耳 / 右耳 / 雙耳交替 / 雙耳同時 / 雙耳居中同源)",
+            "vocals (人聲獨立多標籤：正常說話 / 耳語 / 喘息／嬌喘 / 無說話)",
+            "actions (原子動作與道具獨立多標籤：舔耳 / 掏耳 / 棉花棒 / 吮吸 / 揉耳朵 / 心音 / ...)",
+            "attributes (強度深度節奏風格獨立多標籤：深舔 / 淺舔 / 輕舔 / 高耳壓 / 中高速 / 助眠向 / 色氣向)",
+        ],
+        "total_clips": n_total,
+        "total_hours": round(total_hours, 3),
+        "clean_labeled_train_clips": int(len(train_indices)),
+        "trained_tags": tag_memories,
+        "spatial_distribution": dict(sp_counts_all),
+        "vocal_side_distribution": dict(vs_counts_all),
+        "mixed_cluster_splits": mixed_splits,
+        "unlabeled_cluster_predictions": unlabeled_preds,
+        "special_notes": special_notes,
+    }
+    mem_v2_path = out_dir / "taxonomy_memory_v2.json"
+    mem_v2_path.write_text(json.dumps(mem_v2, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    console.print(
+        f"[green]多軸多標籤分類系統重建完成：{n_total} 段（{total_hours:.2f} 小時）｜"
+        f"{len(tag_names)} 個獨立原子分類器 -> {model_npz_path.resolve()} / {idx_out_path.resolve()}[/green]"
+    )
+    return mem_v2
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="CLAP + 物理聲學主動學習音訊分類引擎")
+    parser = argparse.ArgumentParser(description="CLAP + 22 維物理聲學多軸多標籤分類引擎")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_prep = sub.add_parser("prepare-pack", help="提取 14 維物理特徵 + Silero VAD 並打包 48kHz OGG")
+    p_prep = sub.add_parser("prepare-pack", help="提取 22 維物理特徵 + 雙耳 Silero VAD 並打包 48kHz OGG")
     p_prep.add_argument("--in-dir", default="data/master_library/raw_clips")
     p_prep.add_argument("--lib-dir", default="data/master_library")
     p_prep.add_argument("--pack-dir", default="data/tmp/clap_pack_48k")
@@ -1267,10 +2123,15 @@ def main() -> None:
         help="逗號分隔之既有 Whisper 聽寫紀錄",
     )
 
-    p_cl = sub.add_parser("cluster", help="對 CLAP+DSP 向量分群並輸出人類審核清單")
+    p_ref = sub.add_parser("refresh-features", help="本地重算 22 維空間／語音諧波／雙耳 VAD 特徵（免重跑 CLAP）")
+    p_ref.add_argument("--lib-dir", default="data/master_library")
+    p_ref.add_argument("--clips-dir", default="data/master_library/raw_clips")
+    p_ref.add_argument("--workers", type=int, default=4)
+
+    p_cl = sub.add_parser("cluster", help="對 CLAP+DSP 向量分群並輸出多軸多標籤審核清單")
     p_cl.add_argument("--lib-dir", default="data/master_library")
     p_cl.add_argument("--clips-dir", default="data/master_library/raw_clips")
-    p_cl.add_argument("--memory-dir", default="", help="讀取既有原型記憶的目錄（空白時同 --lib-dir）")
+    p_cl.add_argument("--memory-dir", default="", help="讀取多標籤分類模型的目錄（空白時同 --lib-dir）")
     p_cl.add_argument("--prefix", default="C", help="分群編號前綴，例如 C 或 R2_C")
     p_cl.add_argument("--min-k", type=int, default=0)
     p_cl.add_argument("--max-k", type=int, default=0)
@@ -1280,10 +2141,21 @@ def main() -> None:
     p_cl.add_argument("--known-thr", type=float, default=0.78)
     p_cl.add_argument("--out-md", default="docs/taxonomy_review_round1.md")
 
-    p_app = sub.add_parser("apply-labels", help="將人類回饋標籤寫入永久原型記憶")
+    p_train = sub.add_parser("train-multilabel", help="跨回合彙整人類正交多標籤並訓練監督式獨立多標籤分類器")
+    p_train.add_argument(
+        "--rounds",
+        default="data/master_library,data/master_library/round2",
+        help="逗號分隔的各回合資料庫目錄",
+    )
+    p_train.add_argument("--annotations-json", required=True, help="結構化多軸原子標籤 JSON")
+    p_train.add_argument("--out-dir", default="data/master_library")
+    p_train.add_argument("--min-tag-clips", type=int, default=10)
+    p_train.add_argument("--reg-c", type=float, default=4.0)
+
+    p_app = sub.add_parser("apply-labels", help="舊版單群字串相容指令（拒絕複合標籤；請優先使用 train-multilabel）")
     p_app.add_argument("--lib-dir", default="data/master_library")
     p_app.add_argument("--labels-json", default="")
-    p_app.add_argument("--map", default="", help="格式例如 C01=純濕舔耳,C02=掏耳乾摩擦")
+    p_app.add_argument("--map", default="")
 
     args = parser.parse_args()
     if args.cmd == "prepare-pack":
@@ -1294,6 +2166,12 @@ def main() -> None:
             pack_dir=Path(args.pack_dir),
             config_path=args.config,
             whisper_audit_paths=w_paths,
+            workers=args.workers,
+        )
+    elif args.cmd == "refresh-features":
+        run_refresh_features(
+            lib_dir=Path(args.lib_dir),
+            clips_dir=Path(args.clips_dir),
             workers=args.workers,
         )
     elif args.cmd == "cluster":
@@ -1310,6 +2188,15 @@ def main() -> None:
             min_k=args.min_k,
             max_k=args.max_k,
         )
+    elif args.cmd == "train-multilabel":
+        r_dirs = [Path(p.strip()) for p in args.rounds.split(",") if p.strip()]
+        run_train_multilabel(
+            round_dirs=r_dirs,
+            annotations_path=Path(args.annotations_json),
+            out_dir=Path(args.out_dir),
+            min_tag_clips=args.min_tag_clips,
+            reg_c=args.reg_c,
+        )
     elif args.cmd == "apply-labels":
         lmap: dict[str, dict[str, Any]] = {}
         special_notes: list[str] = []
@@ -1320,7 +2207,7 @@ def main() -> None:
         if args.map:
             lmap.update(_parse_label_map_arg(args.map))
         if not lmap:
-            raise ValueError("請提供 --labels-json 或 --map，例如 --map 'C01=純濕舔耳'")
+            raise ValueError("請提供 --labels-json 或 --map")
         run_apply_labels(lib_dir=Path(args.lib_dir), labels_map=lmap, special_notes=special_notes)
 
 

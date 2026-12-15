@@ -49,13 +49,13 @@ def _compute_noise_floor_db(audio: np.ndarray, sr: int) -> float:
     return round(float(np.percentile(db_win, 10)), 2)
 
 
-def _score_clip_speech(
+def _score_audio_array_speech(
     vad: SileroVAD,
-    flac_path: Path,
+    audio: np.ndarray,
+    sr: int,
     prob_thr: float,
 ) -> dict[str, Any]:
-    """Compute per-ear Silero VAD speech metrics and mic noise floor."""
-    audio, sr = sf.read(str(flac_path), dtype="float32", always_2d=True)
+    """Compute per-ear Silero VAD speech metrics and mic noise floor from an in-memory stereo/mono array."""
     noise_floor_db = _compute_noise_floor_db(audio, sr)
     clean_mic = bool(noise_floor_db <= -53.0)
 
@@ -83,10 +83,17 @@ def _score_clip_speech(
             "max_contiguous_speech_ms": 0.0,
             "noise_floor_db": noise_floor_db,
             "clean_mic": clean_mic,
+            "vad_left_ratio": 0.0,
+            "vad_right_ratio": 0.0,
+            "vad_left_max": 0.0,
+            "vad_right_max": 0.0,
+            "vad_vocal_side": "none",
         }
 
     frame_ms = (int(vad.window_size_samples) / 16000.0) * 1000.0
-    arr = np.maximum.reduce(per_channel_probs)
+    p_l = per_channel_probs[0]
+    p_r = per_channel_probs[1] if len(per_channel_probs) >= 2 else p_l
+    arr = np.maximum(p_l, p_r)
 
     cur_run = 0
     max_run = 0
@@ -98,13 +105,54 @@ def _score_clip_speech(
         else:
             cur_run = 0
 
+    vad_left_ratio = round(float(np.mean(p_l >= prob_thr)), 4)
+    vad_right_ratio = round(float(np.mean(p_r >= prob_thr)), 4)
+    vad_left_max = round(float(np.max(p_l)), 4)
+    vad_right_max = round(float(np.max(p_r)), 4)
+
+    if len(per_channel_probs) == 1:
+        vad_vocal_side = "both" if (vad_left_ratio >= 0.02 or vad_left_max >= 0.50) else "none"
+    elif (vad_left_ratio >= 0.02 and vad_right_ratio >= 0.02) or (
+        vad_left_max >= 0.50
+        and vad_right_max >= 0.50
+        and vad_left_ratio <= 2.5 * max(vad_right_ratio, 1e-4)
+        and vad_right_ratio <= 2.5 * max(vad_left_ratio, 1e-4)
+    ):
+        if vad_left_ratio >= 2.5 * max(vad_right_ratio, 1e-4) and vad_right_ratio < 0.05:
+            vad_vocal_side = "left"
+        elif vad_right_ratio >= 2.5 * max(vad_left_ratio, 1e-4) and vad_left_ratio < 0.05:
+            vad_vocal_side = "right"
+        else:
+            vad_vocal_side = "both"
+    elif vad_left_ratio >= 0.02 or (vad_left_max >= 0.50 and vad_left_ratio >= 2.5 * max(vad_right_ratio, 1e-4)):
+        vad_vocal_side = "left"
+    elif vad_right_ratio >= 0.02 or (vad_right_max >= 0.50 and vad_right_ratio >= 2.5 * max(vad_left_ratio, 1e-4)):
+        vad_vocal_side = "right"
+    else:
+        vad_vocal_side = "none"
+
     return {
         "max_speech_prob": round(float(np.max(arr)), 4),
         "speech_ratio": round(float(np.mean(arr >= prob_thr)), 4),
         "max_contiguous_speech_ms": round(max_run * frame_ms, 1),
         "noise_floor_db": noise_floor_db,
         "clean_mic": clean_mic,
+        "vad_left_ratio": vad_left_ratio,
+        "vad_right_ratio": vad_right_ratio,
+        "vad_left_max": vad_left_max,
+        "vad_right_max": vad_right_max,
+        "vad_vocal_side": vad_vocal_side,
     }
+
+
+def _score_clip_speech(
+    vad: SileroVAD,
+    flac_path: Path,
+    prob_thr: float,
+) -> dict[str, Any]:
+    """Compute per-ear Silero VAD speech metrics and mic noise floor."""
+    audio, sr = sf.read(str(flac_path), dtype="float32", always_2d=True)
+    return _score_audio_array_speech(vad, audio, sr, prob_thr=prob_thr)
 
 
 _WHISPER_BOILERPLATE: tuple[str, ...] = (
