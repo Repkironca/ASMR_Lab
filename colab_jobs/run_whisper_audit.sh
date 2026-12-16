@@ -6,14 +6,18 @@ COLAB_BIN="${COLAB_BIN:-colab}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-PACK_DIR="$PROJECT_DIR/data/tmp/whisper_pack_16k"
-WHISPER_OUT_LOCAL="$PROJECT_DIR/data/whisper_audit_v2.jsonl"
+PACK_DIR="${ASMR_PACK_DIR:-$PROJECT_DIR/data/tmp/whisper_pack_16k}"
+PACK_BASE="$(basename "$PACK_DIR")"
+PACK_PARENT="$(dirname "$PACK_DIR")"
+WHISPER_OUT_LOCAL="${ASMR_WHISPER_OUT_LOCAL:-$PROJECT_DIR/data/whisper_audit_v2.jsonl}"
+WHISPER_LANG="${ASMR_WHISPER_LANG:-auto}"
 SESSION="asmr-l4-whisper"
 
 if [[ ! -f "$PACK_DIR/metadata.jsonl" ]]; then
   echo "錯誤：找不到 16kHz 打包檔 $PACK_DIR/metadata.jsonl" >&2
   exit 1
 fi
+mkdir -p "$(dirname "$WHISPER_OUT_LOCAL")"
 
 echo "[1/6] 驗證 Google Colab CLI 登入狀態..."
 if ! timeout --kill-after=15 30 "$COLAB_BIN" whoami >/dev/null 2>&1; then
@@ -44,14 +48,18 @@ retry_cmd() {
   timeout --kill-after=15 "$dur" "$@"
 }
 
-echo "[2/6] 打包 16kHz OGG 輕量包 whisper_pack_16k..."
-tar -cf "$TMP_WORK/whisper_pack.tar" -C "$PROJECT_DIR/data/tmp" whisper_pack_16k/metadata.jsonl whisper_pack_16k/clips
+echo "[2/6] 打包 16kHz OGG 輕量包 $PACK_BASE..."
+tar -cf "$TMP_WORK/whisper_pack.tar" -C "$PACK_PARENT" "$PACK_BASE/metadata.jsonl" "$PACK_BASE/clips"
 split -b 20M "$TMP_WORK/whisper_pack.tar" "$TMP_WORK/wp_part_"
 rm -f "$TMP_WORK/whisper_pack.tar"
 
-echo "[3/6] 開啟 Colab L4 GPU ($SESSION)..."
+echo "[3/6] 開啟 Colab GPU ($SESSION，優先 L4 失敗自動切換 T4)..."
 timeout --kill-after=10 30 "$COLAB_BIN" stop -s "$SESSION" >/dev/null 2>&1 || true
-retry_cmd 120 "$COLAB_BIN" new -s "$SESSION" --gpu L4
+if ! timeout --kill-after=15 90 "$COLAB_BIN" new -s "$SESSION" --gpu L4; then
+  echo "L4 暫時無法配置，自動切換至 T4 GPU..."
+  timeout --kill-after=10 30 "$COLAB_BIN" stop -s "$SESSION" >/dev/null 2>&1 || true
+  retry_cmd 90 "$COLAB_BIN" new -s "$SESSION" --gpu T4
+fi
 
 echo "[4/6] 安裝 Whisper 依賴..."
 retry_cmd 180 "$COLAB_BIN" install -s "$SESSION" openai-whisper soundfile scipy
@@ -63,7 +71,7 @@ print("PREP_OK")
 PYEOF
 retry_cmd 90 "$COLAB_BIN" exec -s "$SESSION" -f "$TMP_WORK/prep.py" --timeout 60
 
-echo "[5/6] 上傳 OGG 分塊並啟動背景 Whisper turbo 掃描..."
+echo "[5/6] 上傳 OGG 分塊並啟動背景 Whisper turbo 掃描 (language=$WHISPER_LANG)..."
 for part in "$TMP_WORK"/wp_part_*; do
   bname="$(basename "$part")"
   echo "  上傳分塊 $bname..."
@@ -73,9 +81,10 @@ done
 cat > "$TMP_WORK/extract_and_launch.py" << 'PYEOF'
 import os, subprocess
 subprocess.run("cat /content/wp_parts/wp_part_* | tar -xf - -C /content && rm -rf /content/wp_parts", shell=True, check=True)
+pack_base = os.environ.get("ASMR_PACK_BASE", "whisper_pack_16k")
 env = os.environ.copy()
-env["ASMR_CLIPS_DIR"] = "/content/whisper_pack_16k/clips"
-env["ASMR_METADATA_PATH"] = "/content/whisper_pack_16k/metadata.jsonl"
+env["ASMR_CLIPS_DIR"] = f"/content/{pack_base}/clips"
+env["ASMR_METADATA_PATH"] = f"/content/{pack_base}/metadata.jsonl"
 env["ASMR_WHISPER_OUT"] = "/content/whisper_out/whisper_audit_v2.jsonl"
 env["PYTHONUNBUFFERED"] = "1"
 with open("/content/whisper_out/whisper.log", "w") as logf:
@@ -91,7 +100,7 @@ with open("/content/whisper_out/whisper.pid", "w") as pidf:
 print("WHISPER_LAUNCHED_PID:", proc.pid)
 PYEOF
 retry_cmd 120 "$COLAB_BIN" upload -s "$SESSION" "$SCRIPT_DIR/step1b_whisper_audit.py" "/content/step1b_whisper_audit.py"
-retry_cmd 150 "$COLAB_BIN" exec -s "$SESSION" -f "$TMP_WORK/extract_and_launch.py" --timeout 120
+retry_cmd 150 "$COLAB_BIN" exec -s "$SESSION" -f "$TMP_WORK/extract_and_launch.py" --timeout 120 --env "ASMR_PACK_BASE=$PACK_BASE" --env "ASMR_WHISPER_LANG=$WHISPER_LANG"
 
 cat > "$TMP_WORK/poll_whisper.py" << 'PYEOF'
 import os

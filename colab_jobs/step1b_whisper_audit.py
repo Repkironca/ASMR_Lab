@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import os
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -16,9 +17,22 @@ import whisper
 from scipy.signal import resample_poly
 
 
+def _read_audio_safe(path: Path) -> tuple[np.ndarray, int]:
+    try:
+        return sf.read(str(path), dtype="float32", always_2d=True)
+    except Exception:
+        cmd = [
+            "ffmpeg", "-v", "error", "-i", str(path),
+            "-f", "f32le", "-acodec", "pcm_f32le", "-ar", "16000", "pipe:1",
+        ]
+        probe = subprocess.run(cmd, check=True, stdout=subprocess.PIPE)
+        arr = np.frombuffer(probe.stdout, dtype=np.float32)
+        return arr.reshape(-1, 1), 16000
+
+
 def _prepare_binaural_whisper_audio(flac_path: Path) -> np.ndarray:
     """Load 16kHz mono directly or resample L/R separately to 16kHz and peak-normalize."""
-    audio, sr = sf.read(str(flac_path), dtype="float32", always_2d=True)
+    audio, sr = _read_audio_safe(flac_path)
     if sr == 16000 and audio.shape[1] == 1:
         return np.clip(audio[:, 0], -1.0, 1.0).astype(np.float32)
 
@@ -62,12 +76,19 @@ def main() -> None:
         "--out-file",
         default=os.environ.get("ASMR_WHISPER_OUT", "/content/whisper_out/whisper_audit.jsonl"),
     )
+    parser.add_argument(
+        "--language",
+        default=os.environ.get("ASMR_WHISPER_LANG", "auto"),
+        help="Target language code or 'auto' for CJK/English auto-detection",
+    )
     args, _ = parser.parse_known_args()
 
     clips_dir = Path(args.clips_dir)
     meta_path = Path(args.metadata)
     out_file = Path(args.out_file)
     out_file.parent.mkdir(parents=True, exist_ok=True)
+    req_lang = args.language.strip().lower()
+    lang_kw = None if req_lang in ("", "auto") else req_lang
 
     records = [
         json.loads(line)
@@ -76,11 +97,10 @@ def main() -> None:
     ]
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"Loading Whisper turbo on {device} for {len(records)} clips...")
+    print(f"Loading Whisper turbo on {device} (language={args.language}) for {len(records)} clips...")
     model = whisper.load_model("turbo", device=device)
 
     out_rows: list[str] = []
-    watch_targets = ("趣声调音测试_seg001", "女仆系列：由_seg028")
 
     for idx, rec in enumerate(records, start=1):
         fname = Path(rec.get("pack_file") or rec["file_name"]).name
@@ -91,7 +111,7 @@ def main() -> None:
         audio_16k = _prepare_binaural_whisper_audio(clip_path)
         res = model.transcribe(
             audio_16k,
-            language="zh",
+            language=lang_kw,
             fp16=(device == "cuda"),
             temperature=0.0,
             beam_size=2,
@@ -100,6 +120,27 @@ def main() -> None:
             logprob_threshold=-1.2,
             verbose=False,
         )
+
+        detected_lang = str(res.get("language", "") or (lang_kw or "")).strip().lower()
+        segments_raw = res.get("segments") or []
+        min_nsp_raw = min((float(s.get("no_speech_prob", 1.0)) for s in segments_raw), default=1.0)
+        if lang_kw is None and detected_lang not in ("zh", "ja", "ko", "en") and min_nsp_raw < 0.78:
+            mel_audio = whisper.pad_or_trim(audio_16k)
+            mel = whisper.log_mel_spectrogram(mel_audio, n_mels=model.dims.n_mels).to(model.device)
+            _, lang_probs = model.detect_language(mel)
+            cjk_best = max(("zh", "ja", "ko"), key=lambda lg: float(lang_probs.get(lg, 0.0)))
+            res = model.transcribe(
+                audio_16k,
+                language=cjk_best,
+                fp16=(device == "cuda"),
+                temperature=0.0,
+                beam_size=2,
+                condition_on_previous_text=False,
+                no_speech_threshold=0.75,
+                logprob_threshold=-1.2,
+                verbose=False,
+            )
+            detected_lang = cjk_best
 
         segments = [
             {
@@ -110,7 +151,7 @@ def main() -> None:
                 "avg_logprob": round(float(s.get("avg_logprob", -5.0)), 4),
                 "compression_ratio": round(float(s.get("compression_ratio", 0.0)), 3),
             }
-            for s in res.get("segments", [])
+            for s in (res.get("segments") or [])
         ]
 
         min_nsp = min((s["no_speech_prob"] for s in segments), default=1.0)
@@ -120,15 +161,13 @@ def main() -> None:
         row: dict[str, Any] = {
             "file_name": rec["file_name"],
             "source_file": rec.get("source_file", ""),
+            "detected_language": detected_lang,
             "text": full_text,
             "segments": segments,
             "min_no_speech_prob": round(min_nsp, 4),
             "max_avg_logprob": round(max_lp, 4),
         }
         out_rows.append(json.dumps(row, ensure_ascii=False))
-
-        if any(wt in fname for wt in watch_targets):
-            print(f"[WATCH_TARGET] {fname} -> text={full_text!r} | segments={segments}")
 
         if idx % 25 == 0 or idx == len(records):
             print(f"Whisper audit progress: {idx}/{len(records)}")
