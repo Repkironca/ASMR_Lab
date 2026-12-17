@@ -1,4 +1,4 @@
-# Credentials, session files & private channel configs
+# Local credentials & configs
 .env
 .env.*
 !.env.example
@@ -55,7 +55,7 @@ demos/
 Thumbs.db
 .vscode/
 
-# Private strategy, technical analyses, taxonomy reports & labeling reviews
+# Local docs & reports
 docs/
 reports/
 *_report.md
