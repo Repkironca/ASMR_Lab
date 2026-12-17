@@ -19,9 +19,12 @@
   - `src/dataset_builder.py` & `src/build_v3_dataset.py`：合併 CJK Whisper 複檢結果並依原檔真實底噪門檻過濾高底噪異常，組裝多創作者純淨無剪接長窗與雙耳配對訓練集。
   - `colab_jobs/step2_train_v3_and_gen20min.py` & `colab_jobs/run_v3_train_and_20min.sh`：將訓練、串流生成、Whisper `turbo` 零人聲檢核、異常片段重抽與純 CPU 跨段縫合拆分為獨立隔離階段（含 VRAM 自動探針、磁碟潛空間快取與同聲道防塌縮 RePaint 護欄）。
   - `colab_jobs/step4_gen_zh_countdown.py` & `colab_jobs/run_zh_countdown.sh`：透過 `Qwen3-TTS`（Built-in Voice + `sdpa`）依聲學氣音比（`voicing_ratio` / 高頻氣流能量）自動挑軌合成中文耳語語料。
+  - `src/build_tw_whisper_dataset.py`：從雙耳立體聲 ASMR 音檔以分耳 `Silero VAD` 隔離主導人聲耳道（避免雙耳異相抵銷），重取樣為 `24 kHz` 近距離氣音微語資料集並依 `voicing_ratio` 與情緒動態分層抽樣。
+  - `colab_jobs/step5_train_tw_f5tts.py` & `colab_jobs/run_tw_3min_pipeline.sh`：分階段雲端 `F5TTS_v1_Base` 繁中氣音微調、3 階語氣參考樣本自動挑選、3 取 1 生成與 `Whisper turbo` 拼音/數字閉環回測 QC，並重用 `LoRA v3` 生成 3 分鐘獨立雙耳舔耳床軌。
 - **多頻段母帶強化與雙耳語音混音**
   - `src/master_asmr.py`：以互補式 `180 Hz` 零相位分頻獨立追蹤「低頻耳壓 (`35–180 Hz`)」與「唇舌口水細節 (`>180 Hz`)」漸進曲線，搭配雙耳連動去刺耳／噴麥抑制、門控 `7.5k–16.5kHz` 濕度激勵、睡前平滑等響與 `-1.5 dBFS` 限幅。
   - `src/mix_countdown_asmr.py`：以 RBJ 雙二階近麥 EQ、真實人頭遮蔽效應（`ILD 15 dB + ITD 0.55 ms + 2.8 kHz LPF`）、死寂壓縮與同耳側鏈壓低（sidechain ducking）混音雙耳耳語與生成舔耳床軌。
+  - `src/mix_tw_3min_asmr.py`：兩階段預先測長與分章節時間錨定雙耳混音器，支援 `180 Hz` 互補式床軌清晰度救護、左↔右交替平滑融合至雙耳環繞遞進，與無重疊倒數音軌對齊。
 - **音訊滑窗抄襲與相似度檢驗器（獨立 Web UI + CLI）**
   - `src/similarity_checker.py`：以 32-bit 時頻差分感知雜湊（FFT 加速滑窗）＋ 2D Log-Mel NCC 結構相關驗證是否誤抄襲任何 Training Data，支援自訂目標時長百分比滑窗。
   - `src/similarity_ui.py` + `src/ui/similarity.html`：零外部相依獨立本機網頁介面，提供視覺化時間軸熱力圖、資料夾瀏覽器與 A/B 片段即時試聽。
