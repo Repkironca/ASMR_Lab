@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import math
@@ -306,6 +307,7 @@ def build_dataset(
     max_noise_floor_db: float = -38.0,
     min_active_rms_db: float = -48.0,
     max_voiced_share: float = 0.25,
+    exclude_globs: list[str] | None = None,
 ) -> dict[str, Any]:
     target_sr = 24000
     clips_dir = out_dir / "clips"
@@ -327,7 +329,10 @@ def build_dataset(
             console.print(f"[yellow]跳過不存在的資料夾：{dir_path}[/yellow]")
             continue
         audio_files = sorted(
-            p for p in dir_path.rglob("*") if p.is_file() and p.suffix.lower() in (".flac", ".wav")
+            p for p in dir_path.rglob("*")
+            if p.is_file()
+            and p.suffix.lower() in (".flac", ".wav")
+            and not any(fnmatch.fnmatch(p.name, pat) for pat in (exclude_globs or ()))
         )
         for fpath in audio_files:
             scanned_files += 1
@@ -529,6 +534,7 @@ def main() -> None:
     parser.add_argument("--max-noise-floor-db", type=float, default=-38.0)
     parser.add_argument("--min-active-rms-db", type=float, default=-48.0)
     parser.add_argument("--max-voiced-share", type=float, default=0.25)
+    parser.add_argument("--exclude-glob", action="append", default=[], help="排除檔名萬用字元（如重複音檔）")
     args = parser.parse_args()
 
     parsed_sources = [_parse_source_spec(s) for s in args.sources]
@@ -544,6 +550,7 @@ def main() -> None:
         max_noise_floor_db=args.max_noise_floor_db,
         min_active_rms_db=args.min_active_rms_db,
         max_voiced_share=args.max_voiced_share,
+        exclude_globs=args.exclude_glob,
     )
 
 

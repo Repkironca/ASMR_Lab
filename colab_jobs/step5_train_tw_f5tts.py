@@ -75,11 +75,22 @@ def _patch_torchaudio() -> None:
 
 def _ensure_patch_runner() -> Path:
     runner = Path("/content/f5_patch_runner.py")
-    code = """import runpy, sys, types
+    code = """import os, runpy, sys, types
 import numpy as np
 import soundfile as sf
 import torch
 import torchaudio
+
+sys.path.insert(0, "/content/F5-TTS/src")
+sys.path.insert(0, "/content")
+
+try:
+    import tw_g2p
+    vocab_p = "/content/f5_patch_vocab.txt" if os.path.exists("/content/f5_patch_vocab.txt") else None
+    tw_g2p.install_f5tts_tw_g2p_hook(vocab_p)
+    print(f"[TW-G2P] Subprocess hook active (vocab={vocab_p})", flush=True)
+except Exception as exc:
+    print(f"[TW-G2P WARN] Hook init failed in subprocess: {exc}", flush=True)
 
 orig_load = torchaudio.load
 def _safe_load(filepath, *args, **kwargs):
@@ -116,6 +127,22 @@ runpy.run_path(target, run_name="__main__")
 """
     runner.write_text(code, encoding="utf-8")
     return runner
+
+
+def _activate_tw_g2p(vocab_path: Path | None = None) -> None:
+    try:
+        import tw_g2p
+        vp = str(vocab_path) if (vocab_path and vocab_path.exists()) else None
+        tw_g2p.install_f5tts_tw_g2p_hook(vp)
+        chk = tw_g2p.tw_convert_char_to_pinyin(["氣息", "發現囉"])
+        print(f"[TW-G2P] Hook active (vocab={vp}) verify={chk}", flush=True)
+    except Exception as exc:
+        print(f"[TW-G2P WARN] Failed activating TW-G2P hook: {exc}", flush=True)
+
+
+def _get_speech_lines(script: dict[str, Any]) -> list[dict[str, Any]]:
+    items = script.get("events") if "events" in script else script.get("lines", [])
+    return [ev for ev in items if ev.get("enabled", True) and ev.get("type", "speech") == "speech"]
 
 
 _WHISPER_PROMPT_TW = (
@@ -229,7 +256,13 @@ def _compute_mono_acoustics(wav: np.ndarray, sr: int) -> dict[str, float]:
     }
 
 
-def _stage_transcribe(dataset_dir: Path, f5_dir: Path, out_dir: Path, device: str) -> None:
+def _stage_transcribe(
+    dataset_dir: Path,
+    f5_dir: Path,
+    out_dir: Path,
+    device: str,
+    refs_override_dir: Path | None = None,
+) -> None:
     import whisper as whisper_mod
     from huggingface_hub import hf_hub_download
     import step2_train_v3_and_gen20min as s2
@@ -345,6 +378,10 @@ def _stage_transcribe(dataset_dir: Path, f5_dir: Path, out_dir: Path, device: st
         shutil.rmtree(raw_in)
     wavs_dir.mkdir(parents=True, exist_ok=True)
 
+    # Download official vocab BEFORE prepare_csv_wavs so TW-G2P subprocess runner validates against it
+    official_vocab = Path(hf_hub_download("SWivid/F5-TTS", "F5TTS_v1_Base/vocab.txt"))
+    shutil.copy2(official_vocab, "/content/f5_patch_vocab.txt")
+
     # Standard SWivid/F5-TTS prepare_csv_wavs.py skips header via next(reader) and reads audio_file|text
     meta_csv = raw_in / "metadata.csv"
     f5_data_dir = f5_dir / "data/tw_vtuber_whisper_pinyin"
@@ -395,7 +432,6 @@ def _stage_transcribe(dataset_dir: Path, f5_dir: Path, out_dir: Path, device: st
         raise RuntimeError("prepare_csv_wavs.py failed across all metadata input formats")
 
     # Ensure vocab.txt exactly matches F5TTS_v1_Base official vocab.txt
-    official_vocab = Path(hf_hub_download("SWivid/F5-TTS", "F5TTS_v1_Base/vocab.txt"))
     ds_vocab = f5_data_dir / "vocab.txt"
     if not ds_vocab.exists() or ds_vocab.read_bytes() != official_vocab.read_bytes():
         print("[transcribe] Aligning dataset vocab.txt to official F5TTS_v1_Base/vocab.txt...")
@@ -475,24 +511,37 @@ def _stage_transcribe(dataset_dir: Path, f5_dir: Path, out_dir: Path, device: st
     refs_dir = out_dir / "refs"
     refs_dir.mkdir(parents=True, exist_ok=True)
     selected_refs: dict[str, Any] = {}
-    for tier, item in (("gentle", ref_gentle), ("tease", ref_tease), ("climax", ref_climax)):
-        dst_ref = refs_dir / f"ref_{tier}.wav"
-        shutil.copy2(item["wav_path"], dst_ref)
-        selected_refs[tier] = {
-            "path": str(dst_ref),
-            "clip_id": item["clip_id"],
-            "duration_sec": item["duration_sec"],
-            "voicing_ratio": item["voicing_ratio"],
-            "breath_air_db": item["breath_air_db"],
-            "arousal_score": item["arousal_score"],
-            "noise_floor_db": item["noise_floor_db"],
-            "avg_logprob": item["avg_logprob"],
-            "text": item["text"],
-        }
-        print(
-            f"  [REF {tier:6s}] {item['clip_id']} ({item['duration_sec']:.2f}s, voice={item['voicing_ratio']:.3f}, "
-            f"air={item['breath_air_db']:+.1f}dB, arousal={item['arousal_score']:.3f}): {item['text']}"
-        )
+    override_json = (refs_override_dir / "selected_refs_override.json") if refs_override_dir else None
+    if override_json and override_json.exists():
+        ov = json.loads(override_json.read_text(encoding="utf-8"))
+        for tier in ("gentle", "tease", "climax"):
+            info = ov[tier]
+            src_wav = refs_override_dir / Path(info["file_name"]).name
+            if not src_wav.exists():
+                src_wav = refs_override_dir / info["file_name"]
+            dst_ref = refs_dir / f"ref_{tier}.wav"
+            shutil.copy2(src_wav, dst_ref)
+            selected_refs[tier] = {**info, "path": str(dst_ref)}
+            print(f"  [CURATED REF {tier:6s}] {info.get('clip_id', dst_ref.name)} ({info.get('duration_sec', 0):.2f}s): {info['text']}")
+    else:
+        for tier, item in (("gentle", ref_gentle), ("tease", ref_tease), ("climax", ref_climax)):
+            dst_ref = refs_dir / f"ref_{tier}.wav"
+            shutil.copy2(item["wav_path"], dst_ref)
+            selected_refs[tier] = {
+                "path": str(dst_ref),
+                "clip_id": item["clip_id"],
+                "duration_sec": item["duration_sec"],
+                "voicing_ratio": item["voicing_ratio"],
+                "breath_air_db": item["breath_air_db"],
+                "arousal_score": item["arousal_score"],
+                "noise_floor_db": item["noise_floor_db"],
+                "avg_logprob": item["avg_logprob"],
+                "text": item["text"],
+            }
+            print(
+                f"  [REF {tier:6s}] {item['clip_id']} ({item['duration_sec']:.2f}s, voice={item['voicing_ratio']:.3f}, "
+                f"air={item['breath_air_db']:+.1f}dB, arousal={item['arousal_score']:.3f}): {item['text']}"
+            )
 
     (out_dir / "selected_refs.json").write_text(json.dumps(selected_refs, indent=2, ensure_ascii=False), encoding="utf-8")
     stats = {
@@ -634,7 +683,7 @@ def _stage_train_f5(f5_dir: Path, out_dir: Path, device: str) -> None:
         base_raw_keys = list(sf_base.keys())
         base_has_ema_prefix = any(k.startswith("ema_model.") for k in base_raw_keys)
         base_key_map = {(k[len("ema_model.") :] if k.startswith("ema_model.") else k): k for k in base_raw_keys}
-        sample_keys = [k for k in m_clean.keys() if k in base_key_map and m_clean[k].dtype.is_floating_point][:25]
+        sample_keys = [k for k in m_clean.keys() if k in base_key_map and m_clean[k].is_floating_point()][:25]
         b_sample = {k: sf_base.get_tensor(base_key_map[k]) for k in sample_keys}
         b_non_trans = {
             k: sf_base.get_tensor(raw_k)
@@ -678,6 +727,7 @@ def _stage_train_f5(f5_dir: Path, out_dir: Path, device: str) -> None:
     gc.collect()
 
     # Smoke test load & 1-sentence synthesis to confirm checkpoint compatibility
+    _activate_tw_g2p(out_dir / "vocab.txt")
     from f5_tts.api import F5TTS
 
     refs = json.loads((out_dir / "selected_refs.json").read_text(encoding="utf-8"))
@@ -742,6 +792,7 @@ def _synthesize_batch(
     from f5_tts.api import F5TTS
 
     _patch_torchaudio()
+    _activate_tw_g2p(out_dir / "vocab.txt")
     f5 = F5TTS(
         model="F5TTS_v1_Base",
         ckpt_file=str(out_dir / "f5tts_tw_vtuber_ema_fp16.safetensors"),
@@ -826,7 +877,8 @@ def _synthesize_batch(
 def _stage_gen_voices(script_json: Path, out_dir: Path, device: str) -> None:
     script = json.loads(script_json.read_text(encoding="utf-8"))
     refs = json.loads((out_dir / "selected_refs.json").read_text(encoding="utf-8"))
-    _synthesize_batch(script["lines"], refs, out_dir, device=device, round_tag="", speed_mult=1.0)
+    lines = _get_speech_lines(script)
+    _synthesize_batch(lines, refs, out_dir, device=device, round_tag="", speed_mult=1.0)
     _write_ok_flag(out_dir, "gen_voices")
     print("[gen_voices] STAGE DONE.")
 
@@ -887,18 +939,24 @@ def _stage_qc_voices(script_json: Path, out_dir: Path, device: str) -> None:
 
     flagged: list[dict[str, Any]] = []
     winners: list[dict[str, Any]] = []
-    for line in script["lines"]:
+    speech_lines = _get_speech_lines(script)
+    for line in speech_lines:
         lid = line["id"]
         pool = by_line.get(lid, [])
         is_cd = bool(line.get("is_countdown", False))
         is_cd_zero = is_cd and int(line.get("count", -1)) == 0
-        max_trim = 4.2 if is_cd_zero else (2.75 if is_cd else 9.0)
-        min_trim = 0.70 if is_cd else 1.6
+        max_trim = 4.6 if is_cd_zero else (3.8 if is_cd else 9.0)
+        min_trim = 0.65 if is_cd else 0.75
 
         def _valid_take(t: dict[str, Any]) -> bool:
             if not np.isfinite(t["peak"]) or t["peak"] <= 0.005 or t["peak"] > 1.5:
                 return False
             if t["trimmed_sec"] < min_trim or t["trimmed_sec"] > max_trim:
+                return False
+            hyp = str(t.get("whisper_hyp", ""))
+            if re.search(r"([^\u4e00-\u9fff\s])\1{4,}", hyp) or re.search(r"[A-Za-zＡ-Ｚａ-ｚ]{4,}", hyp):
+                return False
+            if len(hyp) > max(28, int(len(str(t.get("target_text", ""))) * 2.5)):
                 return False
             if is_cd and not t.get("digit_hit", False):
                 return False
@@ -948,7 +1006,7 @@ def _stage_qc_voices(script_json: Path, out_dir: Path, device: str) -> None:
 
     flagged_ids = [f["id"] for f in flagged]
     report = {
-        "total_lines": len(script["lines"]),
+        "total_lines": len(speech_lines),
         "flagged_count": len(flagged_ids),
         "flagged": flagged,
         "mean_asr_sim": round(float(np.mean([w["asr_sim"] for w in winners])), 4),
@@ -969,13 +1027,13 @@ def _stage_regen_voices(script_json: Path, out_dir: Path, device: str) -> None:
         return
     script = json.loads(script_json.read_text(encoding="utf-8"))
     refs = json.loads((out_dir / "selected_refs.json").read_text(encoding="utf-8"))
-    line_map = {l["id"]: l for l in script["lines"]}
+    line_map = {l["id"]: l for l in _get_speech_lines(script)}
 
     cands = json.loads((out_dir / "candidates_meta.json").read_text(encoding="utf-8"))
     existing_rounds = sum(1 for c in cands if c["take_name"].startswith("r") and c["line_id"] == flagged[0]["id"]) // 3
     r_tag = f"r{existing_rounds + 1}_"
 
-    too_long = [line_map[f["id"]] for f in flagged if f["reason"] == "dur_out_of_range" and f["trimmed_sec"] > 2.75]
+    too_long = [line_map[f["id"]] for f in flagged if f["reason"] == "dur_out_of_range" and f["trimmed_sec"] > 3.8]
     others = [line_map[f["id"]] for f in flagged if line_map[f["id"]] not in too_long]
     if too_long:
         _synthesize_batch(too_long, refs, out_dir, device=device, round_tag=r_tag, speed_mult=1.06)
@@ -985,21 +1043,32 @@ def _stage_regen_voices(script_json: Path, out_dir: Path, device: str) -> None:
     print(f"[regen_voices] STAGE DONE ({len(flagged)} lines regenerated as {r_tag}*).")
 
 
-def _build_3min_bed_blueprints(s2: Any) -> list[tuple[str, str, int, list[str]]]:
+def _build_bed_blueprints(s2: Any, bed_duration_sec: float = 182.0) -> list[tuple[str, str, int, list[str]]]:
+    if bed_duration_sec >= 240.0:
+        prompts = [
+            s2._P_GENTLE, s2._P_WARM, s2._P_TEASE_MED, s2._P_TEASE_MED,
+            s2._P_SENSUAL_MED, s2._P_SENSUAL_MED, s2._P_SENSUAL_FAST, s2._P_SENSUAL_FAST,
+        ]
+        return [
+            ("bed_L", "L", 25101, prompts),
+            ("bed_R", "R", 25201, prompts),
+        ]
     prompts = [s2._P_GENTLE, s2._P_WARM, s2._P_TEASE_MED, s2._P_SENSUAL_MED, s2._P_SENSUAL_FAST]
     return [
-        ("bed3_L", "L", 15101, prompts),
-        ("bed3_R", "R", 15201, prompts),
+        ("bed_L", "L", 15101, prompts),
+        ("bed_R", "R", 15201, prompts),
     ]
 
 
-def _stage_gen_bed(out_dir: Path, lora_dir: Path, device: str, amp_dtype: torch.dtype, infer_steps: int) -> None:
+def _stage_gen_bed(
+    out_dir: Path, lora_dir: Path, device: str, amp_dtype: torch.dtype, infer_steps: int, bed_duration_sec: float = 182.0,
+) -> None:
     import step2_train_v3_and_gen20min as s2
 
     if not (lora_dir / "adapter_model.safetensors").exists():
         raise FileNotFoundError(f"Missing LoRA v3 weights in {lora_dir}")
 
-    blueprints = _build_3min_bed_blueprints(s2)
+    blueprints = _build_bed_blueprints(s2, bed_duration_sec=bed_duration_sec)
     uniq_bp = sorted({p for _, _, _, plist in blueprints for p in plist})
     all_prompts = [p for bp in uniq_bp for p in (s2._prompt_for_side(bp, "L"), s2._prompt_for_side(bp, "R"))]
 
@@ -1059,7 +1128,7 @@ def _stage_gen_bed(out_dir: Path, lora_dir: Path, device: str, amp_dtype: torch.
                     "file_name": rel_name,
                 }
             )
-            print(f"  Bed Chunk {cid:02d}/10 [{stream_name}] ILD={metrics['ild_mean_db']:+.1f}dB RMS={metrics['rms_db']:.1f}dB")
+            print(f"  Bed Chunk {cid:02d} [{stream_name}] ILD={metrics['ild_mean_db']:+.1f}dB RMS={metrics['rms_db']:.1f}dB")
             z_prev = next_z
 
     meta_payload = {
@@ -1110,7 +1179,9 @@ def _stage_qc_bed(out_dir: Path, device: str) -> None:
     print(f"[qc_bed] STAGE DONE: flagged={flagged_ids}")
 
 
-def _stage_regen_bed(out_dir: Path, lora_dir: Path, device: str, amp_dtype: torch.dtype, infer_steps: int) -> None:
+def _stage_regen_bed(
+    out_dir: Path, lora_dir: Path, device: str, amp_dtype: torch.dtype, infer_steps: int, bed_duration_sec: float = 182.0,
+) -> None:
     import step2_train_v3_and_gen20min as s2
 
     flagged_ids = set(json.loads((out_dir / "bed_qc_flagged.json").read_text(encoding="utf-8")))
@@ -1125,7 +1196,7 @@ def _stage_regen_bed(out_dir: Path, lora_dir: Path, device: str, amp_dtype: torc
     overlap_frames = int(meta["overlap_frames"])
     total_frames = stride_frames + overlap_frames
 
-    blueprints = _build_3min_bed_blueprints(s2)
+    blueprints = _build_bed_blueprints(s2, bed_duration_sec=bed_duration_sec)
     uniq_bp = sorted({p for _, _, _, plist in blueprints for p in plist})
     all_prompts = [p for bp in uniq_bp for p in (s2._prompt_for_side(bp, "L"), s2._prompt_for_side(bp, "R"))]
     pipe, encoded_prompts, _, _, _, _, _ = s2._load_lora_inference_pipe(lora_dir, all_prompts, device=device, amp_dtype=amp_dtype)
@@ -1166,7 +1237,7 @@ def _stage_regen_bed(out_dir: Path, lora_dir: Path, device: str, amp_dtype: torc
     _write_ok_flag(out_dir, "regen_bed")
 
 
-def _stage_stitch_bed(out_dir: Path) -> None:
+def _stage_stitch_bed(out_dir: Path, bed_duration_sec: float = 182.0, bed_prefix: str = "bed_3min") -> None:
     import step2_train_v3_and_gen20min as s2
 
     meta = json.loads((out_dir / "bed_chunks_meta.json").read_text(encoding="utf-8"))
@@ -1174,7 +1245,7 @@ def _stage_stitch_bed(out_dir: Path) -> None:
     hop = int(meta["hop_length"])
     stride_samples = int(meta["stride_frames"]) * hop
     overlap_samples = int(meta["overlap_frames"]) * hop
-    bed_samples = int(round(182.0 * sr))
+    bed_samples = int(round(bed_duration_sec * sr))
 
     streams: dict[str, list[dict[str, Any]]] = {}
     qc_rows: list[dict[str, Any]] = []
@@ -1203,10 +1274,12 @@ def _stage_stitch_bed(out_dir: Path) -> None:
     for sname in streams:
         streams[sname].sort(key=lambda x: int(x["q_idx"]))
 
-    bed_l = s2._stitch_stream(streams["bed3_L"], stride_samples, overlap_samples, sr, out_len_samples=bed_samples)
-    bed_r = s2._stitch_stream(streams["bed3_R"], stride_samples, overlap_samples, sr, out_len_samples=bed_samples)
-    sf.write(str(out_dir / "bed_3min_L.flac"), bed_l, sr, subtype="PCM_16", format="FLAC")
-    sf.write(str(out_dir / "bed_3min_R.flac"), bed_r, sr, subtype="PCM_16", format="FLAC")
+    l_key = next(k for k in streams if k.endswith("_L"))
+    r_key = next(k for k in streams if k.endswith("_R"))
+    bed_l = s2._stitch_stream(streams[l_key], stride_samples, overlap_samples, sr, out_len_samples=bed_samples)
+    bed_r = s2._stitch_stream(streams[r_key], stride_samples, overlap_samples, sr, out_len_samples=bed_samples)
+    sf.write(str(out_dir / f"{bed_prefix}_L.flac"), bed_l, sr, subtype="PCM_16", format="FLAC")
+    sf.write(str(out_dir / f"{bed_prefix}_R.flac"), bed_r, sr, subtype="PCM_16", format="FLAC")
 
     bed_qc = {
         "duration_sec": round(bed_samples / sr, 3),
@@ -1214,23 +1287,26 @@ def _stage_stitch_bed(out_dir: Path) -> None:
         "speech_flagged_chunks": sum(1 for r in qc_rows if r["speech_flagged"]),
         "chunks": qc_rows,
     }
-    (out_dir / "bed_3min_qc.json").write_text(json.dumps(bed_qc, indent=2, ensure_ascii=False), encoding="utf-8")
+    (out_dir / f"{bed_prefix}_qc.json").write_text(json.dumps(bed_qc, indent=2, ensure_ascii=False), encoding="utf-8")
     _write_ok_flag(out_dir, "stitch_bed")
-    print(f"[stitch_bed] Saved 182s bed_3min_L/R.flac (speech_flagged={bed_qc['speech_flagged_chunks']})")
+    print(f"[stitch_bed] Saved {bed_duration_sec:.0f}s {bed_prefix}_L/R.flac (speech_flagged={bed_qc['speech_flagged_chunks']})")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Staged Colab GPU script for F5-TTS fine-tuning & 3-min ASMR synthesis")
+    parser = argparse.ArgumentParser(description="Staged Colab GPU script for F5-TTS fine-tuning & binaural ASMR synthesis")
     parser.add_argument(
         "--stage",
         choices=["transcribe", "train_f5", "gen_voices", "qc_voices", "regen_voices", "gen_bed", "qc_bed", "regen_bed", "stitch_bed"],
         required=True,
     )
-    parser.add_argument("--dataset-dir", default="/content/dataset_tw_whisper_raw")
+    parser.add_argument("--dataset-dir", default=os.environ.get("ASMR_DATASET_DIR", "/content/dataset_tw_whisper_raw"))
     parser.add_argument("--f5-dir", default="/content/F5-TTS")
     parser.add_argument("--lora-dir", default="/content/lora_v3_out/lora_ema")
-    parser.add_argument("--script-json", default="/content/tw_3min_script.json")
-    parser.add_argument("--out-dir", default="/content/tw_3min_out")
+    parser.add_argument("--script-json", default=os.environ.get("ASMR_SCRIPT_PATH", "/content/tw_3min_script.json"))
+    parser.add_argument("--out-dir", default=os.environ.get("ASMR_OUT_DIR", "/content/tw_3min_out"))
+    parser.add_argument("--refs-override-dir", default=os.environ.get("ASMR_REFS_OVERRIDE_DIR", "/content/curated_refs"))
+    parser.add_argument("--bed-duration-sec", type=float, default=float(os.environ.get("ASMR_BED_SEC", "182.0")))
+    parser.add_argument("--bed-prefix", default=os.environ.get("ASMR_BED_PREFIX", "bed_3min"))
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -1251,8 +1327,10 @@ def main() -> None:
 
     print(f"[STAGE={args.stage}] Device={device} | VRAM={vram_gb:.1f} GB")
 
+    refs_ov_dir = Path(args.refs_override_dir) if args.refs_override_dir else None
+
     if args.stage == "transcribe":
-        _stage_transcribe(Path(args.dataset_dir), Path(args.f5_dir), out_dir, device)
+        _stage_transcribe(Path(args.dataset_dir), Path(args.f5_dir), out_dir, device, refs_override_dir=refs_ov_dir)
     elif args.stage == "train_f5":
         _stage_train_f5(Path(args.f5_dir), out_dir, device)
     elif args.stage == "gen_voices":
@@ -1262,13 +1340,13 @@ def main() -> None:
     elif args.stage == "regen_voices":
         _stage_regen_voices(Path(args.script_json), out_dir, device)
     elif args.stage == "gen_bed":
-        _stage_gen_bed(out_dir, Path(args.lora_dir), device, amp_dtype, infer_steps)
+        _stage_gen_bed(out_dir, Path(args.lora_dir), device, amp_dtype, infer_steps, bed_duration_sec=args.bed_duration_sec)
     elif args.stage == "qc_bed":
         _stage_qc_bed(out_dir, device)
     elif args.stage == "regen_bed":
-        _stage_regen_bed(out_dir, Path(args.lora_dir), device, amp_dtype, infer_steps)
+        _stage_regen_bed(out_dir, Path(args.lora_dir), device, amp_dtype, infer_steps, bed_duration_sec=args.bed_duration_sec)
     elif args.stage == "stitch_bed":
-        _stage_stitch_bed(out_dir)
+        _stage_stitch_bed(out_dir, bed_duration_sec=args.bed_duration_sec, bed_prefix=args.bed_prefix)
 
 
 if __name__ == "__main__":
