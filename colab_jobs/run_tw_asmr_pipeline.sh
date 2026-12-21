@@ -16,8 +16,9 @@ BED_OUT_LOCAL="${ASMR_BED_OUT:-$PROJECT_DIR/data/tmp/tw_5min_bed}"
 BED_SEC="${ASMR_BED_SEC:-302.0}"
 BED_PREFIX="${ASMR_BED_PREFIX:-bed_5min}"
 SKIP_TRAIN="${ASMR_SKIP_TRAIN:-0}"
+SKIP_BED="${ASMR_SKIP_BED:-0}"
 ENV_FILE="$PROJECT_DIR/.env"
-SESSION="asmr-tw-f5tts-v2"
+SESSION="asmr-tw-f5tts-v3"
 
 if [[ -z "${HF_TOKEN:-}" && -f "$ENV_FILE" ]]; then
   HF_TOKEN="$(grep -E '^HF_TOKEN=' "$ENV_FILE" | tail -n 1 | cut -d'=' -f2- | tr -d "\r\"'" | xargs || true)"
@@ -41,8 +42,8 @@ if [[ ! -f "$SCRIPT_JSON" ]]; then
   echo "錯誤：找不到腳本 $SCRIPT_JSON" >&2
   exit 1
 fi
-if [[ ! -f "$LORA_LOCAL_DIR/adapter_model.safetensors" ]]; then
-  echo "錯誤：找不到本機 LoRA v3 權重 $LORA_LOCAL_DIR/adapter_model.safetensors" >&2
+if (( SKIP_BED == 0 )) && [[ ! -f "$LORA_LOCAL_DIR/adapter_model.safetensors" ]]; then
+  echo "錯誤：找不到本機 LoRA 權重 $LORA_LOCAL_DIR/adapter_model.safetensors" >&2
   exit 1
 fi
 
@@ -78,9 +79,11 @@ retry_cmd() {
 echo "[2/8] 打包雲端素材 (SKIP_TRAIN=$SKIP_TRAIN)..."
 DS_BASE="$(basename "$RAW_DS_DIR")"
 DS_PARENT="$(dirname "$RAW_DS_DIR")"
-tar -cf "$TMP_WORK/lora_ema.tar" -C "$(dirname "$LORA_LOCAL_DIR")" lora_ema
-split -b 20M "$TMP_WORK/lora_ema.tar" "$TMP_WORK/lora_part_"
-rm -f "$TMP_WORK/lora_ema.tar"
+if (( SKIP_BED == 0 )); then
+  tar -cf "$TMP_WORK/lora_ema.tar" -C "$(dirname "$LORA_LOCAL_DIR")" lora_ema
+  split -b 20M "$TMP_WORK/lora_ema.tar" "$TMP_WORK/lora_part_"
+  rm -f "$TMP_WORK/lora_ema.tar"
+fi
 HAS_REFS_OVERRIDE=0
 if (( SKIP_TRAIN == 1 )); then
   split -b 25M "$F5_MODEL_OUT/f5tts_tw_vtuber_ema_fp16.safetensors" "$TMP_WORK/ckpt_up_part_"
@@ -172,11 +175,13 @@ else
     retry_cmd 120 "$COLAB_BIN" upload -s "$SESSION" "$TMP_WORK/curated_refs.tar.gz" "/content/curated_refs/curated_refs.tar.gz"
   fi
 fi
-for part in "$TMP_WORK"/lora_part_*; do
-  bname="$(basename "$part")"
-  echo "  上傳 LoRA v3 分塊 $bname..."
-  retry_cmd 120 "$COLAB_BIN" upload -s "$SESSION" "$part" "/content/lora_v3_out/$bname"
-done
+if (( SKIP_BED == 0 )); then
+  for part in "$TMP_WORK"/lora_part_*; do
+    bname="$(basename "$part")"
+    echo "  上傳 LoRA 分塊 $bname..."
+    retry_cmd 120 "$COLAB_BIN" upload -s "$SESSION" "$part" "/content/lora_v3_out/$bname"
+  done
+fi
 retry_cmd 90 "$COLAB_BIN" upload -s "$SESSION" "$SCRIPT_JSON" "/content/tw_script.json"
 retry_cmd 90 "$COLAB_BIN" upload -s "$SESSION" "$PROJECT_DIR/src/tw_g2p.py" "/content/tw_g2p.py"
 retry_cmd 120 "$COLAB_BIN" upload -s "$SESSION" "$SCRIPT_DIR/step2_train_v3_and_gen20min.py" "/content/step2_train_v3_and_gen20min.py"
@@ -195,7 +200,8 @@ if os.path.exists("/content/tw_out/selected_refs.json"):
     for tier, info in refs.items():
         info["path"] = f"/content/tw_out/refs/ref_{tier}.wav"
     open("/content/tw_out/selected_refs.json", "w", encoding="utf-8").write(json.dumps(refs, indent=2, ensure_ascii=False))
-subprocess.run("cat /content/lora_v3_out/lora_part_* | tar -xf - -C /content/lora_v3_out && rm -f /content/lora_v3_out/lora_part_*", shell=True, check=True)
+if glob.glob("/content/lora_v3_out/lora_part_*"):
+    subprocess.run("cat /content/lora_v3_out/lora_part_* | tar -xf - -C /content/lora_v3_out && rm -f /content/lora_v3_out/lora_part_*", shell=True, check=True)
 if os.path.exists("/content/curated_refs/curated_refs.tar.gz"):
     subprocess.run("tar -xzf /content/curated_refs/curated_refs.tar.gz -C /content/curated_refs && rm -f /content/curated_refs/curated_refs.tar.gz", shell=True, check=True)
 print("UNPACK_OK")
@@ -369,32 +375,34 @@ for round in 1 2 3; do
   run_stage_bg regen_voices 50
 done
 
-echo "[8/8] 使用既有 LoRA v3 生成 ${BED_SEC}s 無對話雙耳舔耳床軌 + QC + 下載成品..."
-run_stage_bg gen_bed 90
+if (( SKIP_BED == 0 )); then
+  echo "[8/8] 使用既有 LoRA 生成 ${BED_SEC}s 無對話雙耳舔耳床軌 + QC + 下載成品..."
+  run_stage_bg gen_bed 90
 
-cat > "$TMP_WORK/check_bflag.py" << 'PYEOF'
+  cat > "$TMP_WORK/check_bflag.py" << 'PYEOF'
 import json
 fl = json.loads(open("/content/tw_out/bed_qc_flagged.json").read())
 print("BED_FLAGGED_COUNT:", len(fl))
 print("BED_FLAGGED:", fl)
 PYEOF
 
-for round in 1 2 3; do
-  run_stage_bg qc_bed 50
-  binfo="$(retry_cmd 90 "$COLAB_BIN" exec -s "$SESSION" -f "$TMP_WORK/check_bflag.py" --timeout 45)"
-  echo "$binfo"
-  if echo "$binfo" | grep -q "BED_FLAGGED_COUNT: 0"; then
-    echo "舔耳床軌 Whisper 零人聲複檢全數通過！"
-    break
-  fi
-  if (( round == 3 )); then
-    echo "已完成 2 輪床軌重抽。"
-    break
-  fi
-  run_stage_bg regen_bed 50
-done
+  for round in 1 2 3; do
+    run_stage_bg qc_bed 50
+    binfo="$(retry_cmd 90 "$COLAB_BIN" exec -s "$SESSION" -f "$TMP_WORK/check_bflag.py" --timeout 45)"
+    echo "$binfo"
+    if echo "$binfo" | grep -q "BED_FLAGGED_COUNT: 0"; then
+      echo "舔耳床軌 Whisper 零人聲複檢全數通過！"
+      break
+    fi
+    if (( round == 3 )); then
+      echo "已完成 2 輪床軌重抽。"
+      break
+    fi
+    run_stage_bg regen_bed 50
+  done
 
-run_stage_bg stitch_bed 30
+  run_stage_bg stitch_bed 30
+fi
 
 cat > "$TMP_WORK/pack_voices.py" << 'PYEOF'
 import subprocess
@@ -405,9 +413,11 @@ retry_cmd 120 "$COLAB_BIN" exec -s "$SESSION" -f "$TMP_WORK/pack_voices.py" --ti
 retry_cmd 180 "$COLAB_BIN" download -s "$SESSION" "$COLAB_OUT_DIR/voices.tar.gz" "$TMP_WORK/voices.tar.gz"
 tar -xzf "$TMP_WORK/voices.tar.gz" -C "$VOICES_OUT_LOCAL"
 
-retry_cmd 180 "$COLAB_BIN" download -s "$SESSION" "$COLAB_OUT_DIR/${BED_PREFIX}_L.flac" "$BED_OUT_LOCAL/${BED_PREFIX}_L.flac"
-retry_cmd 180 "$COLAB_BIN" download -s "$SESSION" "$COLAB_OUT_DIR/${BED_PREFIX}_R.flac" "$BED_OUT_LOCAL/${BED_PREFIX}_R.flac"
-retry_cmd 120 "$COLAB_BIN" download -s "$SESSION" "$COLAB_OUT_DIR/${BED_PREFIX}_qc.json" "$BED_OUT_LOCAL/${BED_PREFIX}_qc.json"
+if (( SKIP_BED == 0 )); then
+  retry_cmd 180 "$COLAB_BIN" download -s "$SESSION" "$COLAB_OUT_DIR/${BED_PREFIX}_L.flac" "$BED_OUT_LOCAL/${BED_PREFIX}_L.flac"
+  retry_cmd 180 "$COLAB_BIN" download -s "$SESSION" "$COLAB_OUT_DIR/${BED_PREFIX}_R.flac" "$BED_OUT_LOCAL/${BED_PREFIX}_R.flac"
+  retry_cmd 120 "$COLAB_BIN" download -s "$SESSION" "$COLAB_OUT_DIR/${BED_PREFIX}_qc.json" "$BED_OUT_LOCAL/${BED_PREFIX}_qc.json"
+fi
 
 timeout --kill-after=10 30 "$COLAB_BIN" stop -s "$SESSION" >/dev/null 2>&1 || true
 "$COLAB_BIN" usage

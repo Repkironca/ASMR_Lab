@@ -242,16 +242,51 @@ def _compute_mono_acoustics(wav: np.ndarray, sr: int) -> dict[str, float]:
 
     nperseg = min(2048, max(len(x), 64))
     freqs, pxx = welch(x, fs=sr, nperseg=nperseg)
+    e_tot = float(np.sum(pxx)) + 1e-18
     air_p = float(np.sum(pxx[(freqs >= 4000.0) & (freqs <= 11000.0)])) + 1e-18
     body_p = float(np.sum(pxx[(freqs >= 300.0) & (freqs <= 2500.0)])) + 1e-18
     breath_air_db = 10.0 * math.log10(air_p / body_p)
+    hi_4k_ratio = float(np.sum(pxx[freqs >= 4000.0]) / e_tot)
+    pos_pxx = np.maximum(pxx, 1e-18)
+    spectral_flatness = float(np.exp(np.mean(np.log(pos_pxx))) / (np.mean(pos_pxx) + 1e-18))
+
+    # Estimate pitch contour variance (F0 std in semitones) on clearly voiced frames to reward expressive human prosody
+    f0_vals: list[float] = []
+    for s in range(0, len(x) - win_v + 1, hop_v):
+        fr = x[s : s + win_v]
+        if math.sqrt(float(np.mean(fr * fr)) + 1e-12) < v_thr:
+            continue
+        fc = fr - float(np.mean(fr))
+        e0 = float(np.dot(fc, fc))
+        if e0 <= 1e-12:
+            continue
+        ac = np.correlate(fc, fc, mode="full")[win_v - 1 :]
+        if lag_max < len(ac):
+            seg_ac = ac[lag_min : lag_max + 1]
+            pk_idx = int(np.argmax(seg_ac))
+            if (float(seg_ac[pk_idx]) / e0) >= 0.62:
+                f0_vals.append(float(sr) / float(lag_min + pk_idx))
+    f0_std_st = 0.0
+    if len(f0_vals) >= 6:
+        med_f0 = float(np.median(f0_vals))
+        st = [12.0 * math.log2(max(fv, 1.0) / max(med_f0, 1.0)) for fv in f0_vals]
+        # Clamp extreme octave jumps
+        st_c = [v for v in st if abs(v) <= 12.0]
+        if len(st_c) >= 5:
+            f0_std_st = float(np.std(st_c))
 
     peak = float(np.max(np.abs(x))) if len(x) > 0 else 0.0
+    rms_all = math.sqrt(float(np.mean(x * x)) + 1e-12)
+    crest = peak / max(rms_all, 1e-6)
     return {
         "duration_sec": round(len(x) / max(sr, 1), 3),
         "trimmed_sec": round(trimmed_sec, 3),
         "voicing_ratio": round(voicing_ratio, 4),
         "breath_air_db": round(breath_air_db, 2),
+        "hi_4k_ratio": round(hi_4k_ratio, 4),
+        "spectral_flatness": round(spectral_flatness, 4),
+        "f0_std_st": round(f0_std_st, 3),
+        "crest": round(crest, 2),
         "peak": round(peak, 4),
     }
 
@@ -287,6 +322,23 @@ def _stage_transcribe(
         if not wav_path.exists():
             _rej("missing_wav")
             continue
+        # Fast path: reuse verified pre-transcribed text from high-accuracy local/script alignment when supplied
+        if rec.get("verified_text"):
+            clean_txt = _clean_tw_text(str(rec["verified_text"]))
+            n_cjk = _cjk_count(clean_txt)
+            if n_cjk >= 2:
+                transcribed_rows.append(
+                    {
+                        **rec,
+                        "wav_path": str(wav_path),
+                        "text": clean_txt,
+                        "cjk_chars": n_cjk,
+                        "avg_logprob": float(rec.get("avg_logprob", -0.15)),
+                        "no_speech_prob": float(rec.get("no_speech_prob", 0.05)),
+                        "compression_ratio": float(rec.get("compression_ratio", 1.0)),
+                    }
+                )
+                continue
         wav, sr = sf.read(str(wav_path), dtype="float32", always_2d=False)
         if wav.ndim > 1:
             wav = wav.mean(axis=1)
@@ -456,54 +508,61 @@ def _stage_transcribe(
 
     strict = [
         r for r in prim_pure
-        if 4.5 <= r["duration_sec"] <= 8.5
+        if 4.0 <= r["duration_sec"] <= 8.5
         and r["avg_logprob"] >= -0.45
         and r["no_speech_prob"] <= 0.30
-        and r["noise_floor_db"] <= -42.0
-        and 10 <= r["cjk_chars"] <= 34
-        and r["voicing_ratio"] <= 0.78
+        and r["noise_floor_db"] <= -46.0
+        and 8 <= r["cjk_chars"] <= 34
+        and 0.40 <= r["voicing_ratio"] <= 0.82
+        and float(r.get("hi_4k_ratio", 0.10)) <= 0.28
+        and float(r.get("spectral_flatness", 0.01)) <= 0.04
     ]
     if len(strict) < 8:
         strict = [
             r for r in prim_pure
-            if 3.6 <= r["duration_sec"] <= 8.9
+            if 3.4 <= r["duration_sec"] <= 8.9
             and r["avg_logprob"] >= -0.58
-            and r["noise_floor_db"] <= -38.0
-            and 8 <= r["cjk_chars"] <= 36
-            and r["voicing_ratio"] <= 0.82
+            and r["noise_floor_db"] <= -40.0
+            and 6 <= r["cjk_chars"] <= 36
+            and 0.35 <= r["voicing_ratio"] <= 0.85
         ]
     if len(strict) < 3:
-        strict = sorted(prim_pure, key=lambda r: (r["noise_floor_db"], -r["avg_logprob"]))[: min(15, len(prim_pure))]
+        strict = sorted(prim_pure, key=lambda r: (r["noise_floor_db"], abs(r["voicing_ratio"] - 0.55), -r["avg_logprob"]))[: min(15, len(prim_pure))]
 
     strict_sorted = sorted(strict, key=lambda r: r["arousal_score"])
     n_s = len(strict_sorted)
     q35 = max(1, int(math.ceil(0.35 * n_s)))
-    gentle_pool = [r for r in strict_sorted if r["voicing_ratio"] <= 0.55] or strict_sorted[:q35]
-    gentle_pool.sort(key=lambda r: (r["arousal_score"], r["voicing_ratio"], r["noise_floor_db"]))
+    # Prefer healthy warm intimate voicing (~0.48-0.65), NEVER unvoiced metallic clips
+    gentle_pool = [r for r in strict_sorted if 0.42 <= r["voicing_ratio"] <= 0.72] or strict_sorted[:q35]
+    gentle_pool.sort(key=lambda r: (r["arousal_score"], abs(r["voicing_ratio"] - 0.52), r["noise_floor_db"]))
     ref_gentle = gentle_pool[0]
 
-    tease_target_idx = int(round(0.65 * (n_s - 1)))
+    tease_target_idx = int(round(0.60 * (n_s - 1)))
     tease_pool = [
         r for r in strict_sorted
-        if r["clip_id"] != ref_gentle["clip_id"] and r["voicing_ratio"] <= 0.70
+        if r["clip_id"] != ref_gentle["clip_id"] and 0.40 <= r["voicing_ratio"] <= 0.78
     ] or [r for r in strict_sorted if r["clip_id"] != ref_gentle["clip_id"]]
     ref_tease = min(
         tease_pool,
         key=lambda r: (
             abs(strict_sorted.index(r) - tease_target_idx) - 3.0 * _intimate_cue_bonus(r["text"]),
+            abs(r["voicing_ratio"] - 0.54),
             r["noise_floor_db"],
-            -r["avg_logprob"],
         ),
     )
 
-    climax_lo = max(0, int(math.floor(0.70 * n_s)))
+    climax_lo = max(0, int(math.floor(0.65 * n_s)))
     climax_pool = [
         r for r in strict_sorted[climax_lo:]
-        if r["clip_id"] not in (ref_gentle["clip_id"], ref_tease["clip_id"])
+        if r["clip_id"] not in (ref_gentle["clip_id"], ref_tease["clip_id"]) and r["voicing_ratio"] >= 0.40
     ] or [r for r in strict_sorted if r["clip_id"] not in (ref_gentle["clip_id"], ref_tease["clip_id"])]
 
     def _climax_key(r: dict[str, Any]) -> tuple[float, float]:
-        score = r["arousal_score"] + _intimate_cue_bonus(r["text"]) + 0.03 * float(np.clip(r["breath_air_db"] + 15.0, 0.0, 20.0))
+        score = (
+            r["arousal_score"]
+            + _intimate_cue_bonus(r["text"])
+            - 0.6 * abs(r["voicing_ratio"] - 0.52)
+        )
         return (-score, r["noise_floor_db"])
 
     ref_climax = sorted(climax_pool, key=_climax_key)[0]
@@ -583,7 +642,7 @@ def _stage_train_f5(f5_dir: Path, out_dir: Path, device: str) -> None:
     grad_accum = 3 if vram_gb >= 22.0 else 4
     sec_per_update = max(10.0, (batch_frames / 100.0) * grad_accum)
     updates_per_epoch = max(1.0, total_sec / sec_per_update)
-    epochs = max(15, min(35, int(round(1350.0 / updates_per_epoch))))
+    epochs = max(15, min(35, int(round(1700.0 / updates_per_epoch))))
     print(f"[train_f5] VRAM={vram_gb:.1f}GB, prec={mixed_prec}, total_sec={total_sec:.0f}s (~{updates_per_epoch:.1f} upd/ep) -> epochs={epochs}")
 
     bnb_ok = False
@@ -800,6 +859,7 @@ def _synthesize_batch(
         device=device,
     )
     infer_params = set(inspect.signature(f5.infer).parameters.keys())
+    print(f"[synth] infer_params={sorted(infer_params)}", flush=True)
     cand_dir = out_dir / "candidates"
     cand_dir.mkdir(parents=True, exist_ok=True)
 
@@ -811,9 +871,24 @@ def _synthesize_batch(
         lid = line["id"]
         tier = line.get("ref_tier", "gentle")
         ref_info = refs[tier]
-        spd = max(0.80, min(1.04, float(line.get("speed", 0.90)) * speed_mult))
+        ref_text_raw = str(ref_info["text"]).strip()
+        if not ref_text_raw.endswith(("。", "！", "？", "，")):
+            ref_text_raw += "。"
+        ref_text_use = ref_text_raw + " "
 
-        for take_k in range(3):
+        is_bare_digit = bool(line.get("is_countdown", False)) and (_cjk_count(str(line.get("text", ""))) <= 2)
+        if is_bare_digit:
+            base_digit = str(line.get("target_digit") or str(line["text"]).strip("…，。？！ ")).strip()
+            gen_text_use = f"{base_digit}。"
+            ref_dur_sec = float(sf.info(ref_info["path"]).duration)
+            dur_cycle = (1.15, 1.35, 1.55, 1.00, 1.45)
+            spd = 1.0
+        else:
+            gen_text_use = str(line["text"])
+            spd = max(0.80, min(1.04, float(line.get("speed", 0.90)) * speed_mult))
+
+        cfg_cycle = (1.85, 2.0, 2.15, 1.95, 2.05)
+        for take_k in range(5):
             take_name = f"{round_tag}t{take_k}"
             if (lid, take_name) in existing_keys:
                 continue
@@ -826,16 +901,19 @@ def _synthesize_batch(
             out_wav = cand_dir / f"{lid}_{take_name}.wav"
             kw: dict[str, Any] = {
                 "ref_file": ref_info["path"],
-                "ref_text": ref_info["text"],
-                "gen_text": line["text"],
+                "ref_text": ref_text_use,
+                "gen_text": gen_text_use,
                 "file_wave": str(out_wav),
-                "nfe_step": 36,
-                "cfg_strength": 2.0,
+                "nfe_step": 48,
+                "cfg_strength": cfg_cycle[take_k % len(cfg_cycle)],
                 "sway_sampling_coef": -1.0,
                 "cross_fade_duration": 0.15,
                 "speed": spd,
                 "remove_silence": False,
             }
+            if is_bare_digit and "fix_duration" in infer_params:
+                target_add = dur_cycle[take_k % len(dur_cycle)] * (1.0 / max(speed_mult, 0.85))
+                kw["fix_duration"] = round(ref_dur_sec + min(1.9, max(0.9, target_add)), 2)
             if "seed" in infer_params:
                 kw["seed"] = seed_val
             kw = {k: v for k, v in kw.items() if k in infer_params}
@@ -937,6 +1015,13 @@ def _stage_qc_voices(script_json: Path, out_dir: Path, device: str) -> None:
     for c in cands:
         by_line.setdefault(c["line_id"], []).append(c)
 
+    refs_data = json.loads((out_dir / "selected_refs.json").read_text(encoding="utf-8"))
+    all_ref_bigrams: set[str] = set()
+    for _info in refs_data.values():
+        _rcjk = re.sub(r"[^\u4e00-\u9fff]+", "", str(_info.get("text", "")))
+        for _i in range(len(_rcjk) - 1):
+            all_ref_bigrams.add(_rcjk[_i : _i + 2])
+
     flagged: list[dict[str, Any]] = []
     winners: list[dict[str, Any]] = []
     speech_lines = _get_speech_lines(script)
@@ -945,46 +1030,98 @@ def _stage_qc_voices(script_json: Path, out_dir: Path, device: str) -> None:
         pool = by_line.get(lid, [])
         is_cd = bool(line.get("is_countdown", False))
         is_cd_zero = is_cd and int(line.get("count", -1)) == 0
-        max_trim = 4.6 if is_cd_zero else (3.8 if is_cd else 9.0)
-        min_trim = 0.65 if is_cd else 0.75
+        is_bare_digit = is_cd and (_cjk_count(str(line.get("text", ""))) <= 2)
+        max_trim = 5.5 if is_cd_zero else (2.6 if is_bare_digit else (3.8 if is_cd else 8.5))
+        min_trim = 0.28 if is_bare_digit else (0.45 if is_cd else 0.70)
+        line_cjk = re.sub(r"[^\u4e00-\u9fff]+", "", str(line.get("text", "")))
+        forbidden_ref_bigrams = {bg for bg in all_ref_bigrams if bg not in line_cjk}
+
+        def _has_ref_leak(hyp_s: str) -> bool:
+            hc = re.sub(r"[^\u4e00-\u9fff]+", "", hyp_s)
+            return any(bg in hc for bg in forbidden_ref_bigrams)
+
+        def _is_metallic(t: dict[str, Any]) -> bool:
+            sfm = float(t.get("spectral_flatness", 0.0))
+            hi4 = float(t.get("hi_4k_ratio", 0.0))
+            if float(t.get("voicing_ratio", 0.0)) < 0.28:
+                return True
+            if hi4 > 0.32:
+                return True
+            if (sfm > 0.055 and hi4 >= 0.12) or sfm > 0.095:
+                return True
+            return False
 
         def _valid_take(t: dict[str, Any]) -> bool:
             if not np.isfinite(t["peak"]) or t["peak"] <= 0.005 or t["peak"] > 1.5:
                 return False
             if t["trimmed_sec"] < min_trim or t["trimmed_sec"] > max_trim:
                 return False
+            # Anti-metallic / anti-collapsed-voicing guards (prevents robotic buzzing takes)
+            if _is_metallic(t):
+                return False
             hyp = str(t.get("whisper_hyp", ""))
+            if _has_ref_leak(hyp):
+                return False
             if re.search(r"([^\u4e00-\u9fff\s])\1{4,}", hyp) or re.search(r"[A-Za-zＡ-Ｚａ-ｚ]{4,}", hyp):
                 return False
+            if is_bare_digit:
+                return bool(t.get("digit_hit", False)) and len(hyp) <= 5
             if len(hyp) > max(28, int(len(str(t.get("target_text", ""))) * 2.5)):
                 return False
             if is_cd and not t.get("digit_hit", False):
                 return False
-            return float(t.get("asr_sim", 0.0)) >= 0.65
+            return float(t.get("asr_sim", 0.0)) >= 0.72
+
+        def _take_rank_score(t: dict[str, Any]) -> float:
+            vr = float(t.get("voicing_ratio", 0.5))
+            sfm = float(t.get("spectral_flatness", 0.02))
+            hi4 = float(t.get("hi_4k_ratio", 0.12))
+            f0_std = float(t.get("f0_std_st", 0.0))
+            expr_bonus = 0.08 * min(f0_std, 4.0) if float(t.get("trimmed_sec", 0.0)) >= 1.2 else 0.0
+            return (
+                1.50 * float(t.get("asr_sim", 0.0))
+                - 0.80 * abs(vr - 0.50)
+                - 4.50 * max(0.0, sfm - 0.015)
+                - 1.20 * max(0.0, hi4 - 0.18)
+                + expr_bonus
+            )
 
         passing = [t for t in pool if _valid_take(t)]
         if not passing:
+            # Penalize ref-text leaks and metallic/collapsed takes heavily even in fallback selection
             best_any = max(
                 pool,
                 key=lambda t: (
+                    1 if not _has_ref_leak(str(t.get("whisper_hyp", ""))) else 0,
                     1 if (not is_cd or t.get("digit_hit")) else 0,
-                    float(t.get("asr_sim", 0.0)) - 0.35 * t["voicing_ratio"],
+                    1 if not _is_metallic(t) else 0,
+                    _take_rank_score(t),
                 ),
             )
             winner = best_any
-            reason = "digit_miss" if (is_cd and not best_any.get("digit_hit")) else (
-                "dur_out_of_range" if not (min_trim <= best_any["trimmed_sec"] <= max_trim) else "low_asr_sim"
-            )
-            flagged.append({"id": lid, "reason": reason, "best_sim": best_any.get("asr_sim"), "trimmed_sec": best_any["trimmed_sec"]})
+            if _has_ref_leak(str(best_any.get("whisper_hyp", ""))):
+                reason = "ref_text_leak"
+            elif float(best_any.get("voicing_ratio", 0.0)) < 0.28:
+                reason = "low_voicing_metallic"
+            elif _is_metallic(best_any):
+                reason = "high_flatness_metallic"
+            elif is_cd and not best_any.get("digit_hit"):
+                reason = "digit_miss"
+            elif not (min_trim <= best_any["trimmed_sec"] <= max_trim):
+                reason = "dur_out_of_range"
+            else:
+                reason = "low_asr_sim"
+            flagged.append({
+                "id": lid,
+                "reason": reason,
+                "best_sim": best_any.get("asr_sim"),
+                "voicing_ratio": best_any.get("voicing_ratio"),
+                "spectral_flatness": best_any.get("spectral_flatness"),
+                "hi_4k_ratio": best_any.get("hi_4k_ratio"),
+                "trimmed_sec": best_any["trimmed_sec"],
+            })
         else:
-            winner = max(
-                passing,
-                key=lambda t: (
-                    1.40 * float(t["asr_sim"])
-                    - 0.55 * float(t["voicing_ratio"])
-                    + 0.02 * float(np.clip(t["breath_air_db"] + 15.0, 0.0, 20.0))
-                ),
-            )
+            winner = max(passing, key=_take_rank_score)
 
         shutil.copy2(out_dir / winner["file_name"], voices_dir / f"{lid}.wav")
         winners.append(
@@ -996,6 +1133,9 @@ def _stage_qc_voices(script_json: Path, out_dir: Path, device: str) -> None:
                 "trimmed_sec": winner["trimmed_sec"],
                 "voicing_ratio": winner["voicing_ratio"],
                 "breath_air_db": winner["breath_air_db"],
+                "hi_4k_ratio": winner.get("hi_4k_ratio", 0.0),
+                "spectral_flatness": winner.get("spectral_flatness", 0.0),
+                "f0_std_st": winner.get("f0_std_st", 0.0),
                 "whisper_hyp": winner.get("whisper_hyp", ""),
             }
         )
@@ -1030,11 +1170,18 @@ def _stage_regen_voices(script_json: Path, out_dir: Path, device: str) -> None:
     line_map = {l["id"]: l for l in _get_speech_lines(script)}
 
     cands = json.loads((out_dir / "candidates_meta.json").read_text(encoding="utf-8"))
-    existing_rounds = sum(1 for c in cands if c["take_name"].startswith("r") and c["line_id"] == flagged[0]["id"]) // 3
+    existing_rounds = sum(1 for c in cands if c["take_name"].startswith("r") and c["line_id"] == flagged[0]["id"]) // 5
     r_tag = f"r{existing_rounds + 1}_"
 
-    too_long = [line_map[f["id"]] for f in flagged if f["reason"] == "dur_out_of_range" and f["trimmed_sec"] > 3.8]
-    others = [line_map[f["id"]] for f in flagged if line_map[f["id"]] not in too_long]
+    def _override_for_regen(f_item: dict[str, Any]) -> dict[str, Any]:
+        ln = dict(line_map[f_item["id"]])
+        if f_item.get("reason") in ("ref_text_leak", "low_asr_sim", "dur_out_of_range"):
+            ln["ref_tier"] = "gentle"
+        return ln
+
+    too_long = [_override_for_regen(f) for f in flagged if f["reason"] == "dur_out_of_range" and f["trimmed_sec"] > 3.8]
+    too_long_ids = {ln["id"] for ln in too_long}
+    others = [_override_for_regen(f) for f in flagged if f["id"] not in too_long_ids]
     if too_long:
         _synthesize_batch(too_long, refs, out_dir, device=device, round_tag=r_tag, speed_mult=1.06)
     if others:

@@ -10,3 +10,4 @@ py7zr>=0.22.0
 faster-whisper>=1.1.0
 pypinyin>=0.53.0
 opencc-python-reimplemented>=0.1.7
+yt-dlp[default]>=2026.12.1

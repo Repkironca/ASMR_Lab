@@ -14,7 +14,7 @@ import numpy as np
 import soundfile as sf
 from rich.console import Console
 from rich.table import Table
-from scipy.signal import butter, sosfilt
+from scipy.signal import butter, sosfilt, welch
 
 from .build_tw_whisper_dataset import _compute_whisper_acoustics, _isolate_dominant_ear, _resample_1d
 from .speech_filter import _WHISPER_BOILERPLATE
@@ -22,6 +22,23 @@ from .transcribe_asmr import load_whisper_model
 
 console = Console()
 _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+_JA_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+_KO_RE = re.compile(r"[\uac00-\ud7af]")
+
+
+def _compute_anti_metallic_metrics(mono_24k: np.ndarray, sr: int = 24000) -> dict[str, float]:
+    """Compute high-frequency hiss ratio and spectral flatness to reject metallic/static noise."""
+    x = mono_24k.astype(np.float64, copy=False)
+    nperseg = min(2048, max(len(x), 64))
+    freqs, pxx = welch(x, fs=sr, nperseg=nperseg)
+    e_tot = float(np.sum(pxx)) + 1e-18
+    hi_4k_ratio = float(np.sum(pxx[freqs >= 4000.0]) / e_tot)
+    pos = np.maximum(pxx, 1e-18)
+    spectral_flatness = float(np.exp(np.mean(np.log(pos))) / (np.mean(pos) + 1e-18))
+    return {
+        "hi_4k_ratio": round(hi_4k_ratio, 4),
+        "spectral_flatness": round(spectral_flatness, 4),
+    }
 
 
 def _merge_intervals(spans: list[tuple[float, float]]) -> list[tuple[float, float]]:
@@ -144,36 +161,43 @@ def _find_candidate_windows(
     return sr, total_sec, windows
 
 
-def _classify_nonverbal_event(ac: dict[str, float], mono_24k: np.ndarray) -> str | None:
-    """Classify unvoiced puffs, soft sighs, and sensual pants while rejecting clicks/scrapes."""
+def _classify_nonverbal_event(
+    ac: dict[str, float],
+    mono_24k: np.ndarray,
+    spec: dict[str, float],
+) -> str | None:
+    """Classify clean unvoiced puffs, soft sighs, and sensual pants while rejecting static/metallic noise."""
     vr = ac["voicing_ratio"]
     air = ac["breath_air_db"]
     act_db = ac["active_rms_db"]
-    if ac["noise_floor_db"] > -46.0 or act_db < -46.0:
+    if ac["noise_floor_db"] > -48.0 or act_db < -46.0:
+        return None
+    # Anti-metallic / anti-hiss spectral guards (catches high-frequency static bursts like false pants)
+    if spec["hi_4k_ratio"] > 0.35 or spec["spectral_flatness"] > 0.06:
         return None
     # Crest factor guard against sharp microphone taps/scrapes
     act_lin = 10.0 ** (act_db / 20.0)
     peak = float(np.max(np.abs(mono_24k))) if len(mono_24k) > 0 else 0.0
     crest = peak / max(act_lin, 1e-6)
-    if crest > 8.5:
+    if crest > 7.0:
         return None
 
-    if vr <= 0.16 and air >= -6.0 and crest <= 7.0:
+    if vr <= 0.18 and air >= -10.0 and spec["hi_4k_ratio"] <= 0.30 and spec["spectral_flatness"] <= 0.05:
         return "breath_puff"
-    if 0.08 <= vr <= 0.38 and air >= -14.0:
+    if 0.08 <= vr <= 0.42 and air >= -16.0:
         return "sigh_soft"
-    if 0.30 <= vr <= 0.72 and act_db >= -44.0:
+    if 0.30 <= vr <= 0.78 and act_db >= -44.0 and spec["hi_4k_ratio"] <= 0.25:
         return "pant_sensual"
     return None
 
 
-def _is_zero_speech(w_model: Any, mono_16k: np.ndarray) -> bool:
-    """Confirm Whisper finds NO spoken words (empty or no_speech_prob >= 0.65 without CJK text)."""
+def _is_zero_speech(w_model: Any, mono_16k: np.ndarray, language: str = "zh") -> bool:
+    """Confirm Whisper finds NO spoken words (empty or no_speech_prob >= 0.65 without speech tokens)."""
     pk = max(float(np.max(np.abs(mono_16k))), 1e-6)
     sig = np.clip(mono_16k / pk * 0.70, -1.0, 1.0).astype(np.float32) if pk > 0.01 else mono_16k.astype(np.float32)
     segs_it, _ = w_model.transcribe(
         sig,
-        language="zh",
+        language=language,
         beam_size=5,
         temperature=0.0,
         condition_on_previous_text=False,
@@ -184,13 +208,14 @@ def _is_zero_speech(w_model: Any, mono_16k: np.ndarray) -> bool:
     segs = list(segs_it)
     if not segs:
         return True
+    tok_re = _CJK_RE if language == "zh" else (_JA_RE if language == "ja" else (_KO_RE if language == "ko" else re.compile(r"[A-Za-z]")))
     for s in segs:
         txt = str(getattr(s, "text", "") or "").strip()
         nsp = float(getattr(s, "no_speech_prob", 1.0))
         lp = float(getattr(s, "avg_logprob", -5.0))
         if not txt or any(b in txt for b in _WHISPER_BOILERPLATE):
             continue
-        if len(_CJK_RE.findall(txt)) >= 1 and (nsp < 0.65 or lp >= -0.80):
+        if len(tok_re.findall(txt)) >= 1 and (nsp < 0.65 or lp >= -0.80):
             return False
     return True
 
@@ -201,6 +226,7 @@ def build_breath_bank(
     out_dir: Path,
     max_per_category: int = 40,
     model_name: str = "large-v3-turbo",
+    language: str = "zh",
 ) -> dict[str, Any]:
     """Extract clean non-verbal breath_puff, sigh_soft, and pant_sensual events into out_dir."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -253,7 +279,8 @@ def build_breath_bank(
                     continue
                 mono_24k = _resample_1d(mono_orig, sr, 24000)
                 ac = _compute_whisper_acoustics(mono_24k, sr=24000)
-                cat = _classify_nonverbal_event(ac, mono_24k)
+                spec = _compute_anti_metallic_metrics(mono_24k, sr=24000)
+                cat = _classify_nonverbal_event(ac, mono_24k, spec)
                 if cat is None:
                     continue
 
@@ -268,6 +295,7 @@ def build_breath_bank(
                     "isolated_ear": ear,
                     "dom_ear_margin_db": dom_margin_db,
                     **ac,
+                    **spec,
                 })
 
     # Pre-rank per category so we run Whisper zero-speech confirmation on strongest candidates first
@@ -312,7 +340,7 @@ def build_breath_bank(
 
         mono_orig, _, _, _ = _isolate_dominant_ear(seg_st, sos_bp)
         mono_16k = _resample_1d(mono_orig, f_sr, 16000)
-        if not _is_zero_speech(w_model, mono_16k):
+        if not _is_zero_speech(w_model, mono_16k, language=language):
             rejected_speech += 1
             continue
 
@@ -363,6 +391,7 @@ def main() -> None:
     parser.add_argument("--out-dir", default="data/breath_bank", help="氣息事件庫輸出目錄")
     parser.add_argument("--max-per-category", type=int, default=40, help="每個類別最多保留筆數")
     parser.add_argument("--model", default="large-v3-turbo", help="確認零詞彙的 faster-whisper 模型")
+    parser.add_argument("--language", default="zh", choices=["zh", "ja", "ko", "en"], help="來源音訊語言")
     args = parser.parse_args()
 
     build_breath_bank(
@@ -371,6 +400,7 @@ def main() -> None:
         out_dir=Path(args.out_dir),
         max_per_category=args.max_per_category,
         model_name=args.model,
+        language=args.language,
     )
 
 

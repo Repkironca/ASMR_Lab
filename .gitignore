@@ -21,6 +21,10 @@ data/
 models/
 outputs/
 demos/
+*_resources/
+*_Resources/
+*.vtt
+*.srt
 *.db
 *.sqlite
 *.sqlite3

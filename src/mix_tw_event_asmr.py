@@ -12,10 +12,11 @@ import numpy as np
 import soundfile as sf
 from rich.console import Console
 from rich.table import Table
+from scipy.ndimage import uniform_filter1d
 from scipy.signal import butter, resample_poly, sosfiltfilt
 
 from .mix_countdown_asmr import (
-    _apply_close_mic_eq,
+    _biquad_shelf_or_peak_sos,
     _binaural_head_shadow,
     _compact_internal_silences,
     _smooth_sidechain_gain,
@@ -23,6 +24,23 @@ from .mix_countdown_asmr import (
 from .mix_tw_3min_asmr import _balance_bed_multiband, _trim_silence_edges
 
 console = Console()
+
+
+def _apply_gentle_intimate_eq(mono: np.ndarray, sr: int, is_speech: bool = True) -> np.ndarray:
+    """Smooth close-mic warmth EQ without harsh digital fizz: gentle +0.8dB@8kHz & 12.5kHz LPF."""
+    x = mono.astype(np.float64, copy=False)
+    if len(x) < 64:
+        return x
+    sections = [
+        butter(2, 65.0, btype="highpass", fs=sr, output="sos"),
+        _biquad_shelf_or_peak_sos("lowshelf", 180.0, 1.5, 0.7, sr),
+        _biquad_shelf_or_peak_sos("peaking", 3200.0, -1.8, 1.2, sr),
+        _biquad_shelf_or_peak_sos("highshelf", 8000.0, 0.8 if is_speech else 0.3, 0.7, sr),
+    ]
+    if sr > 26000:
+        cutoff = 12500.0 if is_speech else 11000.0
+        sections.append(butter(2, cutoff, btype="lowpass", fs=sr, output="sos"))
+    return sosfiltfilt(np.vstack(sections), x)
 
 
 def _active_rms_db(wav: np.ndarray, sr: int, gate_db: float = -48.0) -> float:
@@ -46,22 +64,19 @@ def _prep_mono_voice_or_sfx(
     trim_thresh_db: float = -42.0,
     pad_sec: float = 0.05,
     compact_gap_sec: float | None = 0.24,
-    speed_mult: float = 1.0,
-    max_gain_db: float = 16.0,
+    max_gain_db: float = 12.0,
+    is_speech: bool = True,
 ) -> np.ndarray:
     raw, sr_in = sf.read(str(wav_path), dtype="float32", always_2d=False)
     if raw.ndim > 1:
         raw = raw.mean(axis=-1)
     sig = raw.astype(np.float64)
 
-    eff_sr = sr_in
-    if abs(speed_mult - 1.0) > 1e-3:
-        eff_sr = max(8000, int(round(sr_in / max(0.75, min(1.30, speed_mult)))))
-    if eff_sr != sr_out:
-        g = math.gcd(sr_out, eff_sr)
-        sig = resample_poly(sig, sr_out // g, eff_sr // g)
+    if sr_in != sr_out:
+        g = math.gcd(sr_out, sr_in)
+        sig = resample_poly(sig, sr_out // g, sr_in // g)
 
-    sig = _apply_close_mic_eq(sig, sr_out)
+    sig = _apply_gentle_intimate_eq(sig, sr_out, is_speech=is_speech)
     sig = _trim_silence_edges(sig, sr_out, thresh_db=trim_thresh_db, pad_sec=pad_sec)
     if compact_gap_sec is not None:
         sig = _compact_internal_silences(sig, sr_out, thresh_db=-44.0, keep_sec=compact_gap_sec)
@@ -86,6 +101,7 @@ def _build_event_spatial_bed(
     phase2_start_sec: float,
     phase3_start_sec: float,
     phase4_start_sec: float,
+    bed_high_boost_db: float = 3.0,
 ) -> tuple[np.ndarray, np.ndarray, int]:
     """Assemble 4-act alternating -> dual-ear binaural ear-licking bed at strong ASMR presence."""
     n = min(len(bed_l), len(bed_r))
@@ -141,22 +157,35 @@ def _build_event_spatial_bed(
     w_r = (1.0 - dual_blend) * np.sin(0.5 * math.pi * pan) + dual_blend * 0.72
 
     t_pts = [0.0, phase2_start_sec, phase3_start_sec, phase4_start_sec, max(phase4_start_sec + 5.0, total_sec - 3.5), total_sec]
-    low_gain_db = np.interp(t_sec, t_pts, [-3.0, -1.5, 0.0, +0.5, 0.0, -1.5])
-    high_gain_db = np.interp(t_sec, t_pts, [6.5, 8.0, 9.0, 9.5, 9.0, 7.0])
+    low_gain_db = np.interp(t_sec, t_pts, [-3.0, -2.0, -1.0, -0.5, -1.0, -2.0])
+    hb = float(bed_high_boost_db)
+    high_gain_db = np.interp(t_sec, t_pts, [max(0.0, hb - 1.5), max(0.0, hb - 0.5), hb, hb + 0.8, hb, max(0.0, hb - 1.5)])
 
     bed_l_bal = _balance_bed_multiband(bed_l, sr, low_gain_db, high_gain_db)
     bed_r_bal = _balance_bed_multiband(bed_r, sr, low_gain_db, high_gain_db)
 
-    def _chan_rms_db(arr1d: np.ndarray) -> float:
-        return 20.0 * math.log10(math.sqrt(float(np.mean(arr1d * arr1d)) + 1e-12) + 1e-12)
-
-    # Allow up to +18 dB makeup gain so quiet raw LoRA chunks hit genuine ASMR bed loudness
+    # Smooth 24s block-rate slow RMS leveler per channel so independent LoRA chunks escalate cleanly across acts
     target_base_db = -27.0
-    bed_l_bal *= 10.0 ** (max(-6.0, min(18.0, target_base_db - _chan_rms_db(bed_l_bal[:, 0]))) / 20.0)
-    bed_r_bal *= 10.0 ** (max(-6.0, min(18.0, target_base_db - _chan_rms_db(bed_r_bal[:, 1]))) / 20.0)
+    hop_lv = max(int(round(0.25 * sr)), 1)
 
-    # 4-Act progressive presence arc relative to -27 dBFS: Act1 ~ -31 -> Act2 ~ -27 -> Act3 ~ -24 -> Act4 ~ -23.5
-    arc_db = np.interp(t_sec, t_pts, [-4.0, 0.0, +3.0, +3.5, +3.0, -1.0])
+    def _slow_level_channel(arr2d: np.ndarray, ch: int) -> np.ndarray:
+        sig = arr2d[:, ch]
+        n_sig = len(sig)
+        n_blk = max(1, n_sig // hop_lv)
+        usable = n_blk * hop_lv
+        blk_pow = np.mean(sig[:usable].reshape(n_blk, hop_lv) ** 2, axis=1)
+        blk_pow_sm = uniform_filter1d(blk_pow, size=96, mode="nearest")
+        centers = (np.arange(n_blk, dtype=np.float64) + 0.5) * hop_lv
+        pow_env = np.interp(np.arange(n_sig, dtype=np.float64), centers, blk_pow_sm)
+        rms_env_db = 10.0 * np.log10(np.maximum(pow_env, 1e-12))
+        gain_db = np.clip(target_base_db - rms_env_db, -8.0, 16.5)
+        return arr2d * (10.0 ** (gain_db / 20.0))[:, None]
+
+    bed_l_bal = _slow_level_channel(bed_l_bal, 0)
+    bed_r_bal = _slow_level_channel(bed_r_bal, 1)
+
+    # 4-Act progressive presence arc relative to -27 dBFS
+    arc_db = np.interp(t_sec, t_pts, [-4.5, -0.5, -1.8, +4.5, +4.5, -1.0])
     arc_lin = (10.0 ** (arc_db / 20.0))[:, None]
     return bed_l_bal * arc_lin * w_l[:, None], bed_r_bal * arc_lin * w_r[:, None], alt_switches
 
@@ -217,11 +246,19 @@ def mix_event_tw_track(
     out_master: Path,
     out_voice_only: Path,
     out_qa: Path,
+    bed_high_boost_db: float = 3.0,
+    bed_hp_hz: float = 120.0,
 ) -> dict[str, Any]:
     bed_l, sr = sf.read(str(bed_l_path), dtype="float32", always_2d=True)
     bed_r, sr_r = sf.read(str(bed_r_path), dtype="float32", always_2d=True)
     if sr_r != sr:
         raise ValueError(f"Bed sample rate mismatch: {sr} vs {sr_r}")
+
+    if bed_hp_hz > 0.0:
+        # Remove overwhelming sub-120Hz proximity rumble before RMS normalization & valley panning
+        sos_bed_hp = butter(4, float(bed_hp_hz), btype="highpass", fs=sr, output="sos")
+        bed_l = sosfiltfilt(sos_bed_hp, bed_l.astype(np.float64), axis=0)
+        bed_r = sosfiltfilt(sos_bed_hp, bed_r.astype(np.float64), axis=0)
 
     script = json.loads(script_json.read_text(encoding="utf-8"))
     total_sec = float(script.get("total_sec", 300.0))
@@ -265,8 +302,8 @@ def mix_event_tw_track(
                 tgt_db = -25.0
             stereo = _prep_mono_voice_or_sfx(
                 wav_path, sr, target_rms_db=tgt_db, ear=ear,
-                trim_thresh_db=-40.0, pad_sec=0.04 if is_cd else 0.06,
-                compact_gap_sec=0.14 if is_cd else 0.24, speed_mult=1.0,
+                trim_thresh_db=-40.0, pad_sec=0.05 if is_cd else 0.06,
+                compact_gap_sec=0.22 if is_cd else 0.28, max_gain_db=12.0, is_speech=True,
             )
             chosen_sfx = None
         elif ev_type == "breath_sfx":
@@ -278,11 +315,10 @@ def mix_event_tw_track(
             rec = pool[idx_c % len(pool)]
             cat_cursors[cat] = idx_c + 1
             wav_path = breath_bank_dir / rec["file_name"]
-            jitter = 0.97 + 0.06 * ((idx_c * 37) % 10) / 9.0
-            tgt_db = {1: -27.5, 2: -26.0, 3: -24.5, 4: -24.0}.get(phase, -26.0)
+            tgt_db = {1: -28.0, 2: -26.5, 3: -25.0, 4: -24.5}.get(phase, -26.5)
             stereo = _prep_mono_voice_or_sfx(
                 wav_path, sr, target_rms_db=tgt_db, ear=ear,
-                trim_thresh_db=-46.0, pad_sec=0.05, compact_gap_sec=None, speed_mult=jitter,
+                trim_thresh_db=-46.0, pad_sec=0.05, compact_gap_sec=None, max_gain_db=10.0, is_speech=False,
             )
             chosen_sfx = rec["clip_id"]
         else:
@@ -307,54 +343,76 @@ def mix_event_tw_track(
     p4_default = max(p3_start + 20.0, total_sec - 46.0)
     p4_start = float(anchors.get("phase4", p4_default))
 
+    # Organic timeline mode: honor explicit per-event target_sec across ALL acts including teasing countdown
+    organic_mode = bool(script.get("organic_countdown_timing", False)) or any(
+        ev.get("target_sec") is not None and (int(ev.get("phase", 1)) == 4 or bool(ev.get("is_countdown", False)))
+        for ev in events
+    )
     after_items = [p for p in prepped if p["is_after"]]
     cd_items = [p for p in prepped if (p["phase"] == 4 or p["is_cd"]) and not p["is_after"]]
     p1_items = [p for p in prepped if p["phase"] == 1 and not p["is_cd"] and not p["is_after"]]
     p2_items = [p for p in prepped if p["phase"] == 2 and not p["is_cd"] and not p["is_after"]]
     p3_items = [p for p in prepped if p["phase"] == 3 and not p["is_cd"] and not p["is_after"]]
 
-    # Reserve exact room at the end for countdown + release afterglow
-    after_gap = 0.9
-    after_dur = sum(p["dur_sec"] for p in after_items) + after_gap * max(0, len(after_items) - 1) + (1.4 if after_items else 0.0)
-    cd_gap = 0.22
-    cd_extra_total = sum(0.12 for it in cd_items if it["event"].get("count") in (10, 5, 3, 1, 0))
-    cd_dur = sum(p["dur_sec"] for p in cd_items) + cd_gap * max(0, len(cd_items) - 1) + cd_extra_total
-    end_limit = total_sec - 2.2
-    after_start = max(p4_start + 8.0, end_limit - max(after_dur, 0.0))
-    cd_end = after_start - (1.8 if after_items else 0.0)
-    cd_start = max(p3_start + 15.0, min(p4_start, cd_end - cd_dur))
-
-    # Clamp phase transitions if Act 3 grew slightly
-    p3_end = max(p3_start + 5.0, cd_start - 3.5)
-    p2_end = min(p3_start - 2.5, max(p2_start + 5.0, p3_start - 2.0))
-    p1_end = min(p2_start - 2.5, max(p1_start + 5.0, p2_start - 2.0))
-
     schedule: list[tuple[dict[str, Any], float]] = []
-    schedule.extend(_schedule_phase_block(p1_items, p1_start, p1_end, min_gap_sec=0.70))
-    schedule.extend(_schedule_phase_block(p2_items, p2_start, p2_end, min_gap_sec=0.65))
-    schedule.extend(_schedule_phase_block(p3_items, p3_start, p3_end, min_gap_sec=0.55))
+    if organic_mode:
+        # Place every item at its exact authored target_sec with overlap protection only
+        all_sorted = sorted(
+            prepped,
+            key=lambda it: float(it["event"].get("target_sec", 0.0)),
+        )
+        cur_floor = 1.5
+        min_gap = 0.65
+        end_cap = total_sec - 2.0
+        for it in all_sorted:
+            t_req = float(it["event"].get("target_sec", cur_floor))
+            t_pos = max(cur_floor, t_req)
+            if t_pos + it["dur_sec"] > end_cap:
+                t_pos = max(cur_floor, end_cap - it["dur_sec"])
+            schedule.append((it, t_pos))
+            gap_after = float(it["event"].get("gap_after_sec", min_gap))
+            cur_floor = t_pos + it["dur_sec"] + max(min_gap, gap_after)
+        cd_start = min((s for it, s in schedule if it["is_cd"] or it["phase"] == 4), default=p4_start)
+    else:
+        # Legacy block layout
+        after_gap = 0.9
+        after_dur = sum(p["dur_sec"] for p in after_items) + after_gap * max(0, len(after_items) - 1) + (1.4 if after_items else 0.0)
+        cd_gap = 0.22
+        cd_extra_total = sum(0.12 for it in cd_items if it["event"].get("count") in (10, 5, 3, 1, 0))
+        cd_dur = sum(p["dur_sec"] for p in cd_items) + cd_gap * max(0, len(cd_items) - 1) + cd_extra_total
+        end_limit = total_sec - 2.2
+        after_start = max(p4_start + 8.0, end_limit - max(after_dur, 0.0))
+        cd_end = after_start - (1.8 if after_items else 0.0)
+        cd_start = max(p3_start + 15.0, min(p4_start, cd_end - cd_dur))
 
-    # Place tight rhythmic countdown events
-    cur_t = cd_start
-    for it in cd_items:
-        schedule.append((it, cur_t))
-        extra = 0.12 if it["event"].get("count") in (10, 5, 3, 1, 0) else 0.0
-        cur_t += it["dur_sec"] + cd_gap + extra
+        p3_end = max(p3_start + 5.0, cd_start - 3.5)
+        p2_end = min(p3_start - 2.5, max(p2_start + 5.0, p3_start - 2.0))
+        p1_end = min(p2_start - 2.5, max(p1_start + 5.0, p2_start - 2.0))
 
-    # Place afterglow cleanly after release beat without overlapping previous items
-    after_rem = sum(p["dur_sec"] for p in after_items) + after_gap * max(0, len(after_items) - 1)
-    cur_a = max(cur_t + 1.4, after_start)
-    if cur_a + after_rem > total_sec - 1.5:
-        cur_a = max(cur_t + 0.6, (total_sec - 1.5) - after_rem)
-    for it in after_items:
-        schedule.append((it, cur_a))
-        cur_a += it["dur_sec"] + after_gap
+        schedule.extend(_schedule_phase_block(p1_items, p1_start, p1_end, min_gap_sec=0.70))
+        schedule.extend(_schedule_phase_block(p2_items, p2_start, p2_end, min_gap_sec=0.65))
+        schedule.extend(_schedule_phase_block(p3_items, p3_start, p3_end, min_gap_sec=0.55))
+
+        cur_t = cd_start
+        for it in cd_items:
+            schedule.append((it, cur_t))
+            extra = 0.12 if it["event"].get("count") in (10, 5, 3, 1, 0) else 0.0
+            cur_t += it["dur_sec"] + cd_gap + extra
+
+        after_rem = sum(p["dur_sec"] for p in after_items) + after_gap * max(0, len(after_items) - 1)
+        cur_a = max(cur_t + 1.4, after_start)
+        if cur_a + after_rem > total_sec - 1.5:
+            cur_a = max(cur_t + 0.6, (total_sec - 1.5) - after_rem)
+        for it in after_items:
+            schedule.append((it, cur_a))
+            cur_a += it["dur_sec"] + after_gap
 
     bed_l_n = _fit_len(bed_l)
     bed_r_n = _fit_len(bed_r)
     bed_l_proc, bed_r_proc, alt_switches = _build_event_spatial_bed(
         bed_l_n, bed_r_n, sr, total_sec=total_sec,
         phase2_start_sec=p2_start, phase3_start_sec=p3_start, phase4_start_sec=cd_start,
+        bed_high_boost_db=bed_high_boost_db,
     )
 
     voice_bus = np.zeros((n_samples, 2), dtype=np.float64)
@@ -418,6 +476,21 @@ def mix_event_tw_track(
     bed_mix = bed_l_proc * sc_l + bed_r_proc * sc_r
     sos_hp = butter(2, 35.0, btype="highpass", fs=sr, output="sos")
     bed_mix = sosfiltfilt(sos_hp, bed_mix, axis=0)
+    if sr > 24000:
+        # Tame excess >10.5 kHz digital fizz in bright generated chunks while keeping saliva clarity
+        sos_bed_lp = butter(2, 10500.0, btype="lowpass", fs=sr, output="sos")
+        bed_mix = sosfiltfilt(sos_bed_lp, bed_mix, axis=0)
+
+    # Bed-only soft transient limiter so saliva pops never squash whispered voice on master bus
+    bed_knee, bed_ceil = 0.30, 0.45
+    b_pk = np.maximum(np.abs(bed_mix[:, 0]), np.abs(bed_mix[:, 1]))
+    b_over = b_pk > bed_knee
+    if np.any(b_over):
+        b_hr = bed_ceil - bed_knee
+        b_tgt = bed_knee + b_hr * np.tanh((b_pk[b_over] - bed_knee) / max(b_hr, 1e-6))
+        b_g = np.ones(n_samples, dtype=np.float64)
+        b_g[b_over] = b_tgt / np.maximum(b_pk[b_over], 1e-9)
+        bed_mix *= b_g[:, None]
 
     master = bed_mix + voice_bus
     ceiling = 10.0 ** (-1.5 / 20.0)
@@ -479,6 +552,8 @@ def mix_event_tw_track(
         "speech_ratio_pct": speech_pct,
         "non_speech_ratio_pct": round(100.0 - speech_pct, 2),
         "bed_alt_switches": alt_switches,
+        "bed_hp_hz": bed_hp_hz,
+        "bed_high_boost_db": bed_high_boost_db,
         "placed_events": placed_events,
         "tts_report": voice_meta,
     }
@@ -511,6 +586,8 @@ def main() -> None:
     parser.add_argument("--out-master", default="data/neural_demos/asmr_5min_tw_erotic_countdown_master.flac")
     parser.add_argument("--out-voice-only", default="data/neural_demos/asmr_5min_tw_erotic_countdown_voice_only.flac")
     parser.add_argument("--out-qa", default="data/neural_demos/asmr_5min_tw_erotic_countdown_qa.json")
+    parser.add_argument("--bed-high-boost-db", type=float, default=3.0, help="床軌高頻透明增益 (dB)")
+    parser.add_argument("--bed-hp-hz", type=float, default=120.0, help="床軌載入時 4 階 Butterworth 高通截止頻率 (Hz)，0 為停用")
     args = parser.parse_args()
 
     mix_event_tw_track(
@@ -522,6 +599,8 @@ def main() -> None:
         out_master=Path(args.out_master),
         out_voice_only=Path(args.out_voice_only),
         out_qa=Path(args.out_qa),
+        bed_high_boost_db=args.bed_high_boost_db,
+        bed_hp_hz=args.bed_hp_hz,
     )
 
 
