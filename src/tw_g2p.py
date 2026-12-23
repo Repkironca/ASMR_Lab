@@ -112,6 +112,8 @@ TW_PHRASE_OVERRIDES: dict[str, list[str]] = {
     "倒數": ["dao4", "shu3"],
     "數到": ["shu3", "dao4"],
     "數完": ["shu3", "wan2"],
+    "幫你數": ["bang1", "ni3", "shu3"],
+    "慢慢數": ["man4", "man4", "shu3"],
     "待會": ["dai1", "hui3"],
     "等會": ["deng3", "hui3"],
     "憋著": ["bie1", "zhe"],

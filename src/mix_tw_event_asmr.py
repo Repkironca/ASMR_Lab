@@ -178,14 +178,14 @@ def _build_event_spatial_bed(
         centers = (np.arange(n_blk, dtype=np.float64) + 0.5) * hop_lv
         pow_env = np.interp(np.arange(n_sig, dtype=np.float64), centers, blk_pow_sm)
         rms_env_db = 10.0 * np.log10(np.maximum(pow_env, 1e-12))
-        gain_db = np.clip(target_base_db - rms_env_db, -8.0, 16.5)
+        gain_db = np.clip(target_base_db - rms_env_db, -6.0, 6.0)
         return arr2d * (10.0 ** (gain_db / 20.0))[:, None]
 
     bed_l_bal = _slow_level_channel(bed_l_bal, 0)
     bed_r_bal = _slow_level_channel(bed_r_bal, 1)
 
-    # 4-Act progressive presence arc relative to -27 dBFS
-    arc_db = np.interp(t_sec, t_pts, [-4.5, -0.5, -1.8, +4.5, +4.5, -1.0])
+    # Gentle natural 4-Act escalation relative to -27 dBFS without slamming the limiter
+    arc_db = np.interp(t_sec, t_pts, [-3.0, -1.0, +0.5, +2.0, +2.0, -1.5])
     arc_lin = (10.0 ** (arc_db / 20.0))[:, None]
     return bed_l_bal * arc_lin * w_l[:, None], bed_r_bal * arc_lin * w_r[:, None], alt_switches
 
@@ -247,7 +247,7 @@ def mix_event_tw_track(
     out_voice_only: Path,
     out_qa: Path,
     bed_high_boost_db: float = 3.0,
-    bed_hp_hz: float = 120.0,
+    bed_hp_hz: float = 45.0,
 ) -> dict[str, Any]:
     bed_l, sr = sf.read(str(bed_l_path), dtype="float32", always_2d=True)
     bed_r, sr_r = sf.read(str(bed_r_path), dtype="float32", always_2d=True)
@@ -587,7 +587,7 @@ def main() -> None:
     parser.add_argument("--out-voice-only", default="data/neural_demos/asmr_5min_tw_erotic_countdown_voice_only.flac")
     parser.add_argument("--out-qa", default="data/neural_demos/asmr_5min_tw_erotic_countdown_qa.json")
     parser.add_argument("--bed-high-boost-db", type=float, default=3.0, help="床軌高頻透明增益 (dB)")
-    parser.add_argument("--bed-hp-hz", type=float, default=120.0, help="床軌載入時 4 階 Butterworth 高通截止頻率 (Hz)，0 為停用")
+    parser.add_argument("--bed-hp-hz", type=float, default=45.0, help="床軌載入時 4 階 Butterworth 高通截止頻率 (Hz)，0 為停用")
     args = parser.parse_args()
 
     mix_event_tw_track(

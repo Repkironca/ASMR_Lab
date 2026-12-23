@@ -876,7 +876,8 @@ def _synthesize_batch(
             ref_text_raw += "。"
         ref_text_use = ref_text_raw + " "
 
-        is_bare_digit = bool(line.get("is_countdown", False)) and (_cjk_count(str(line.get("text", ""))) <= 2)
+        is_digit_pair = bool(line.get("is_digit_pair", False))
+        is_bare_digit = (not is_digit_pair) and bool(line.get("is_countdown", False)) and (_cjk_count(str(line.get("text", ""))) <= 2)
         if is_bare_digit:
             base_digit = str(line.get("target_digit") or str(line["text"]).strip("…，。？！ ")).strip()
             gen_text_use = f"{base_digit}。"
@@ -1030,9 +1031,11 @@ def _stage_qc_voices(script_json: Path, out_dir: Path, device: str) -> None:
         pool = by_line.get(lid, [])
         is_cd = bool(line.get("is_countdown", False))
         is_cd_zero = is_cd and int(line.get("count", -1)) == 0
-        is_bare_digit = is_cd and (_cjk_count(str(line.get("text", ""))) <= 2)
-        max_trim = 5.5 if is_cd_zero else (2.6 if is_bare_digit else (3.8 if is_cd else 8.5))
-        min_trim = 0.28 if is_bare_digit else (0.45 if is_cd else 0.70)
+        is_digit_pair = bool(line.get("is_digit_pair", False))
+        is_bare_digit = (not is_digit_pair) and is_cd and (_cjk_count(str(line.get("text", ""))) <= 2)
+        max_trim = 5.5 if is_cd_zero else (4.5 if is_digit_pair else (2.6 if is_bare_digit else (3.8 if is_cd else 8.5)))
+        min_trim = 1.20 if is_digit_pair else (0.28 if is_bare_digit else (0.45 if is_cd else 0.70))
+        target_digits = [str(d) for d in (line.get("target_digits") or [])]
         line_cjk = re.sub(r"[^\u4e00-\u9fff]+", "", str(line.get("text", "")))
         forbidden_ref_bigrams = {bg for bg in all_ref_bigrams if bg not in line_cjk}
 
@@ -1040,10 +1043,27 @@ def _stage_qc_voices(script_json: Path, out_dir: Path, device: str) -> None:
             hc = re.sub(r"[^\u4e00-\u9fff]+", "", hyp_s)
             return any(bg in hc for bg in forbidden_ref_bigrams)
 
+        def _has_leading_stutter(hyp_s: str) -> bool:
+            hc = re.sub(r"[^\u4e00-\u9fff]+", "", hyp_s)
+            if len(hc) >= 2 and hc[0] == hc[1]:
+                if len(line_cjk) < 2 or line_cjk[0] != line_cjk[1]:
+                    return True
+            return False
+
+        def _pair_digits_hit(hyp_s: str) -> bool:
+            if not target_digits:
+                return True
+            hyp_py = _pinyin_seq(hyp_s)
+            for td in target_digits:
+                tp = _pinyin_seq(td)
+                if not tp or tp[0] not in hyp_py:
+                    return False
+            return True
+
         def _is_metallic(t: dict[str, Any]) -> bool:
             sfm = float(t.get("spectral_flatness", 0.0))
             hi4 = float(t.get("hi_4k_ratio", 0.0))
-            if float(t.get("voicing_ratio", 0.0)) < 0.28:
+            if float(t.get("voicing_ratio", 0.0)) < 0.22:
                 return True
             if hi4 > 0.32:
                 return True
@@ -1060,10 +1080,13 @@ def _stage_qc_voices(script_json: Path, out_dir: Path, device: str) -> None:
             if _is_metallic(t):
                 return False
             hyp = str(t.get("whisper_hyp", ""))
-            if _has_ref_leak(hyp):
+            if _has_ref_leak(hyp) or _has_leading_stutter(hyp):
                 return False
             if re.search(r"([^\u4e00-\u9fff\s])\1{4,}", hyp) or re.search(r"[A-Za-zＡ-Ｚａ-ｚ]{4,}", hyp):
                 return False
+            if is_digit_pair:
+                hc = re.sub(r"[^\u4e00-\u9fff]+", "", hyp)
+                return _pair_digits_hit(hyp) and len(hc) <= 5
             if is_bare_digit:
                 return bool(t.get("digit_hit", False)) and len(hyp) <= 5
             if len(hyp) > max(28, int(len(str(t.get("target_text", ""))) * 2.5)):
@@ -1088,24 +1111,29 @@ def _stage_qc_voices(script_json: Path, out_dir: Path, device: str) -> None:
 
         passing = [t for t in pool if _valid_take(t)]
         if not passing:
-            # Penalize ref-text leaks and metallic/collapsed takes heavily even in fallback selection
+            # Penalize ref-text leaks, stutters, and metallic/collapsed takes heavily even in fallback selection
             best_any = max(
                 pool,
                 key=lambda t: (
-                    1 if not _has_ref_leak(str(t.get("whisper_hyp", ""))) else 0,
-                    1 if (not is_cd or t.get("digit_hit")) else 0,
+                    1 if (not _has_ref_leak(str(t.get("whisper_hyp", ""))) and not _has_leading_stutter(str(t.get("whisper_hyp", "")))) else 0,
+                    1 if ((_pair_digits_hit(str(t.get("whisper_hyp", ""))) if is_digit_pair else (not is_cd or t.get("digit_hit")))) else 0,
                     1 if not _is_metallic(t) else 0,
                     _take_rank_score(t),
                 ),
             )
             winner = best_any
-            if _has_ref_leak(str(best_any.get("whisper_hyp", ""))):
+            hyp_b = str(best_any.get("whisper_hyp", ""))
+            if _has_ref_leak(hyp_b):
                 reason = "ref_text_leak"
-            elif float(best_any.get("voicing_ratio", 0.0)) < 0.28:
+            elif _has_leading_stutter(hyp_b):
+                reason = "leading_stutter"
+            elif float(best_any.get("voicing_ratio", 0.0)) < 0.22:
                 reason = "low_voicing_metallic"
             elif _is_metallic(best_any):
                 reason = "high_flatness_metallic"
-            elif is_cd and not best_any.get("digit_hit"):
+            elif is_digit_pair and not _pair_digits_hit(hyp_b):
+                reason = "pair_digit_miss"
+            elif is_cd and not is_digit_pair and not best_any.get("digit_hit"):
                 reason = "digit_miss"
             elif not (min_trim <= best_any["trimmed_sec"] <= max_trim):
                 reason = "dur_out_of_range"
