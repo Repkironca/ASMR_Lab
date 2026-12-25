@@ -102,6 +102,8 @@ def _build_event_spatial_bed(
     phase3_start_sec: float,
     phase4_start_sec: float,
     bed_high_boost_db: float = 3.0,
+    level_mode: str = "broadband",
+    skip_multiband_eq: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, int]:
     """Assemble 4-act alternating -> dual-ear binaural ear-licking bed at strong ASMR presence."""
     n = min(len(bed_l), len(bed_r))
@@ -153,18 +155,46 @@ def _build_event_spatial_bed(
     dual_blend = np.clip((t_sec - blend_t0) / blend_dur, 0.0, 1.0)
     pan[alt_end:] = 0.5
 
-    w_l = (1.0 - dual_blend) * np.cos(0.5 * math.pi * pan) + dual_blend * 0.72
-    w_r = (1.0 - dual_blend) * np.sin(0.5 * math.pi * pan) + dual_blend * 0.72
+    dual_w = 0.90 if level_mode == "canal60" else 0.72
+    w_l = (1.0 - dual_blend) * np.cos(0.5 * math.pi * pan) + dual_blend * dual_w
+    w_r = (1.0 - dual_blend) * np.sin(0.5 * math.pi * pan) + dual_blend * dual_w
 
     t_pts = [0.0, phase2_start_sec, phase3_start_sec, phase4_start_sec, max(phase4_start_sec + 5.0, total_sec - 3.5), total_sec]
-    low_gain_db = np.interp(t_sec, t_pts, [-1.5, 0.0, 1.5, 2.5, 2.5, 0.0])
-    hb = float(bed_high_boost_db)
-    high_gain_db = np.interp(t_sec, t_pts, [0.0, min(0.3, hb), hb, hb + 0.3, hb, 0.0])
+    if skip_multiband_eq:
+        bed_l_bal = bed_l.astype(np.float64, copy=True)
+        bed_r_bal = bed_r.astype(np.float64, copy=True)
+    else:
+        low_gain_db = np.interp(t_sec, t_pts, [-1.5, 0.0, 1.5, 2.5, 2.5, 0.0])
+        hb = float(bed_high_boost_db)
+        high_gain_db = np.interp(t_sec, t_pts, [0.0, min(0.3, hb), hb, hb + 0.3, hb, 0.0])
+        bed_l_bal = _balance_bed_multiband(bed_l, sr, low_gain_db, high_gain_db)
+        bed_r_bal = _balance_bed_multiband(bed_r, sr, low_gain_db, high_gain_db)
 
-    bed_l_bal = _balance_bed_multiband(bed_l, sr, low_gain_db, high_gain_db)
-    bed_r_bal = _balance_bed_multiband(bed_r, sr, low_gain_db, high_gain_db)
+    if level_mode == "canal60":
+        # Level strictly on audible 60-1000 Hz ear-canal band over a smooth 16s window (64 * 0.25s blocks)
+        sos_canal = butter(4, [60.0, 1000.0], btype="bandpass", fs=sr, output="sos")
+        hop_lv = max(int(round(0.25 * sr)), 1)
+        t_pts_c = [0.0, phase2_start_sec, phase3_start_sec, phase4_start_sec, max(phase4_start_sec + 5.0, total_sec - 4.0), total_sec]
+        target_canal_db = np.interp(t_sec, t_pts_c, [-26.5, -21.0, -18.0, -16.5, -16.5, -21.0])
 
-    # Smooth 24s block-rate slow RMS leveler per channel so independent LoRA chunks escalate cleanly across acts
+        def _slow_level_canal60(arr2d: np.ndarray, ch: int) -> np.ndarray:
+            sig = sosfiltfilt(sos_canal, arr2d[:, ch])
+            n_sig = len(sig)
+            n_blk = max(1, n_sig // hop_lv)
+            usable = n_blk * hop_lv
+            blk_pow = np.mean(sig[:usable].reshape(n_blk, hop_lv) ** 2, axis=1)
+            blk_pow_sm = uniform_filter1d(blk_pow, size=64, mode="nearest")
+            centers = (np.arange(n_blk, dtype=np.float64) + 0.5) * hop_lv
+            pow_env = np.interp(np.arange(n_sig, dtype=np.float64), centers, blk_pow_sm)
+            env_db = 10.0 * np.log10(np.maximum(pow_env, 1e-12))
+            gain_db = np.clip(target_canal_db - env_db, -10.0, 12.0)
+            return arr2d * (10.0 ** (gain_db / 20.0))[:, None]
+
+        bed_l_bal = _slow_level_canal60(bed_l_bal, 0)
+        bed_r_bal = _slow_level_canal60(bed_r_bal, 1)
+        return bed_l_bal * w_l[:, None], bed_r_bal * w_r[:, None], alt_switches
+
+    # Legacy broadband 24s block-rate slow RMS leveler
     target_base_db = -27.0
     hop_lv = max(int(round(0.25 * sr)), 1)
 
@@ -248,6 +278,8 @@ def mix_event_tw_track(
     out_qa: Path,
     bed_high_boost_db: float = 0.5,
     bed_hp_hz: float = 20.0,
+    level_mode: str = "broadband",
+    skip_multiband_eq: bool = False,
 ) -> dict[str, Any]:
     bed_l, sr = sf.read(str(bed_l_path), dtype="float32", always_2d=True)
     bed_r, sr_r = sf.read(str(bed_r_path), dtype="float32", always_2d=True)
@@ -255,8 +287,8 @@ def mix_event_tw_track(
         raise ValueError(f"Bed sample rate mismatch: {sr} vs {sr_r}")
 
     if bed_hp_hz > 0.0:
-        # Gentle 2nd-order DC/subsonic blocker that preserves deep ear-canal pressure
-        sos_bed_hp = butter(2, float(bed_hp_hz), btype="highpass", fs=sr, output="sos")
+        # 4th-order zero-phase Butterworth DC/subsonic blocker preserving audible ear-canal pressure
+        sos_bed_hp = butter(4, float(bed_hp_hz), btype="highpass", fs=sr, output="sos")
         bed_l = sosfiltfilt(sos_bed_hp, bed_l.astype(np.float64), axis=0)
         bed_r = sosfiltfilt(sos_bed_hp, bed_r.astype(np.float64), axis=0)
 
@@ -297,9 +329,14 @@ def mix_event_tw_track(
             wav_path = voices_dir / f"{eid}.wav"
             if not wav_path.exists():
                 raise FileNotFoundError(f"找不到語音事件音檔：{wav_path}")
-            tgt_db = {1: -24.5, 2: -23.5, 3: -22.5, 4: -21.5}.get(phase, -23.5)
-            if is_after:
-                tgt_db = -24.0
+            if level_mode == "canal60":
+                tgt_db = {1: -22.5, 2: -21.0, 3: -19.5, 4: -18.5}.get(phase, -21.0)
+                if is_after:
+                    tgt_db = -21.5
+            else:
+                tgt_db = {1: -24.5, 2: -23.5, 3: -22.5, 4: -21.5}.get(phase, -23.5)
+                if is_after:
+                    tgt_db = -24.0
             stereo = _prep_mono_voice_or_sfx(
                 wav_path, sr, target_rms_db=tgt_db, ear=ear,
                 trim_thresh_db=-40.0, pad_sec=0.05 if is_cd else 0.06,
@@ -413,6 +450,8 @@ def mix_event_tw_track(
         bed_l_n, bed_r_n, sr, total_sec=total_sec,
         phase2_start_sec=p2_start, phase3_start_sec=p3_start, phase4_start_sec=cd_start,
         bed_high_boost_db=bed_high_boost_db,
+        level_mode=level_mode,
+        skip_multiband_eq=skip_multiband_eq,
     )
 
     voice_bus = np.zeros((n_samples, 2), dtype=np.float64)
@@ -420,6 +459,8 @@ def mix_event_tw_track(
     breath_only_sec = 0.0
     duck_tgt_l = np.ones(n_samples, dtype=np.float64)
     duck_tgt_r = np.ones(n_samples, dtype=np.float64)
+    duck_lo_tgt_l = np.ones(n_samples, dtype=np.float64)
+    duck_lo_tgt_r = np.ones(n_samples, dtype=np.float64)
     placed_events: list[dict[str, Any]] = []
 
     for item, start_sec in schedule:
@@ -427,13 +468,29 @@ def mix_event_tw_track(
         eid = ev["id"]
         v_stereo = item["stereo"]
         ear = str(ev.get("ear", "C"))
-        if item["type"] == "breath_sfx":
-            default_duck = -4.0
-        elif item["is_cd"] and item["dur_sec"] < 1.5:
-            default_duck = -4.5
+        if level_mode == "canal60":
+            if item["type"] == "breath_sfx":
+                default_duck = -3.0
+                lo_cap = -1.5
+            elif item["is_cd"] and item["dur_sec"] < 1.5:
+                default_duck = -2.5
+                lo_cap = -1.5
+            else:
+                default_duck = -4.0
+                lo_cap = -2.5
+            duck_db = max(float(ev.get("duck_db", default_duck)), default_duck)
+            duck_lo_db = max(duck_db, lo_cap)
+            symp_db = -1.0
         else:
-            default_duck = -6.5
-        duck_db = float(ev.get("duck_db", default_duck))
+            if item["type"] == "breath_sfx":
+                default_duck = -4.0
+            elif item["is_cd"] and item["dur_sec"] < 1.5:
+                default_duck = -4.5
+            else:
+                default_duck = -6.5
+            duck_db = float(ev.get("duck_db", default_duck))
+            duck_lo_db = duck_db
+            symp_db = -1.5
 
         start_idx = max(0, int(round(start_sec * sr)))
         end_idx = min(n_samples - int(round(0.8 * sr)), start_idx + len(v_stereo))
@@ -449,16 +506,24 @@ def mix_event_tw_track(
             breath_only_sec += dur_s
 
         duck_lin = 10.0 ** (duck_db / 20.0)
-        symp_lin = 10.0 ** (-1.5 / 20.0)
+        duck_lo_lin = 10.0 ** (duck_lo_db / 20.0)
+        symp_lin = 10.0 ** (symp_db / 20.0)
+        symp_lo_lin = 10.0 ** (max(symp_db, -1.0) / 20.0)
         if ear == "L":
             duck_tgt_l[start_idx:end_idx] = np.minimum(duck_tgt_l[start_idx:end_idx], duck_lin)
             duck_tgt_r[start_idx:end_idx] = np.minimum(duck_tgt_r[start_idx:end_idx], symp_lin)
+            duck_lo_tgt_l[start_idx:end_idx] = np.minimum(duck_lo_tgt_l[start_idx:end_idx], duck_lo_lin)
+            duck_lo_tgt_r[start_idx:end_idx] = np.minimum(duck_lo_tgt_r[start_idx:end_idx], symp_lo_lin)
         elif ear == "R":
             duck_tgt_r[start_idx:end_idx] = np.minimum(duck_tgt_r[start_idx:end_idx], duck_lin)
             duck_tgt_l[start_idx:end_idx] = np.minimum(duck_tgt_l[start_idx:end_idx], symp_lin)
+            duck_lo_tgt_r[start_idx:end_idx] = np.minimum(duck_lo_tgt_r[start_idx:end_idx], duck_lo_lin)
+            duck_lo_tgt_l[start_idx:end_idx] = np.minimum(duck_lo_tgt_l[start_idx:end_idx], symp_lo_lin)
         else:
             duck_tgt_l[start_idx:end_idx] = np.minimum(duck_tgt_l[start_idx:end_idx], duck_lin)
             duck_tgt_r[start_idx:end_idx] = np.minimum(duck_tgt_r[start_idx:end_idx], duck_lin)
+            duck_lo_tgt_l[start_idx:end_idx] = np.minimum(duck_lo_tgt_l[start_idx:end_idx], duck_lo_lin)
+            duck_lo_tgt_r[start_idx:end_idx] = np.minimum(duck_lo_tgt_r[start_idx:end_idx], duck_lo_lin)
 
         placed_events.append({
             "id": eid,
@@ -478,16 +543,29 @@ def mix_event_tw_track(
 
     sc_l = _smooth_sidechain_gain(duck_tgt_l, sr, attack_ms=140.0, release_ms=280.0)[:, None]
     sc_r = _smooth_sidechain_gain(duck_tgt_r, sr, attack_ms=140.0, release_ms=280.0)[:, None]
-    bed_mix = bed_l_proc * sc_l + bed_r_proc * sc_r
-    sos_hp = butter(2, 20.0, btype="highpass", fs=sr, output="sos")
-    bed_mix = sosfiltfilt(sos_hp, bed_mix, axis=0)
+    if level_mode == "canal60":
+        # Preserve <250 Hz ear-canal tongue seal during speech & countdown
+        sc_lo_l = _smooth_sidechain_gain(duck_lo_tgt_l, sr, attack_ms=140.0, release_ms=280.0)[:, None]
+        sc_lo_r = _smooth_sidechain_gain(duck_lo_tgt_r, sr, attack_ms=140.0, release_ms=280.0)[:, None]
+        sos_xo = butter(4, 250.0, btype="lowpass", fs=sr, output="sos")
+        bl_lo = sosfiltfilt(sos_xo, bed_l_proc, axis=0)
+        bl_hi = bed_l_proc - bl_lo
+        br_lo = sosfiltfilt(sos_xo, bed_r_proc, axis=0)
+        br_hi = bed_r_proc - br_lo
+        bed_mix = (bl_lo * sc_lo_l + bl_hi * sc_l) + (br_lo * sc_lo_r + br_hi * sc_r)
+    else:
+        bed_mix = bed_l_proc * sc_l + bed_r_proc * sc_r
+
+    if bed_hp_hz > 0.0:
+        sos_hp = butter(4, float(bed_hp_hz), btype="highpass", fs=sr, output="sos")
+        bed_mix = sosfiltfilt(sos_hp, bed_mix, axis=0)
     if sr > 24000:
         # Tame excess >10.5 kHz digital fizz in bright generated chunks while keeping saliva clarity
         sos_bed_lp = butter(2, 10500.0, btype="lowpass", fs=sr, output="sos")
         bed_mix = sosfiltfilt(sos_bed_lp, bed_mix, axis=0)
 
-    # Bed-only soft transient limiter so saliva/suction peaks never squash whispered voice on master bus
-    bed_knee, bed_ceil = 0.38, 0.58
+    # Bed-only soft transient limiter so saliva/suction peaks stay dynamic without clipping
+    bed_knee, bed_ceil = (0.65, 0.88) if level_mode == "canal60" else (0.38, 0.58)
     b_pk = np.maximum(np.abs(bed_mix[:, 0]), np.abs(bed_mix[:, 1]))
     b_over = b_pk > bed_knee
     if np.any(b_over):
@@ -498,8 +576,8 @@ def mix_event_tw_track(
         bed_mix *= b_g[:, None]
 
     master = bed_mix + voice_bus
-    ceiling = 10.0 ** (-1.5 / 20.0)
-    knee = 0.68
+    ceiling = 10.0 ** ((-1.0 if level_mode == "canal60" else -1.5) / 20.0)
+    knee = 0.78 if level_mode == "canal60" else 0.68
     for bus in (master, voice_bus):
         pk_s = np.maximum(np.abs(bus[:, 0]), np.abs(bus[:, 1]))
         over = pk_s > knee
@@ -559,6 +637,8 @@ def mix_event_tw_track(
         "bed_alt_switches": alt_switches,
         "bed_hp_hz": bed_hp_hz,
         "bed_high_boost_db": bed_high_boost_db,
+        "level_mode": level_mode,
+        "skip_multiband_eq": skip_multiband_eq,
         "placed_events": placed_events,
         "tts_report": voice_meta,
     }
@@ -592,7 +672,9 @@ def main() -> None:
     parser.add_argument("--out-voice-only", default="data/neural_demos/asmr_5min_tw_erotic_countdown_voice_only.flac")
     parser.add_argument("--out-qa", default="data/neural_demos/asmr_5min_tw_erotic_countdown_qa.json")
     parser.add_argument("--bed-high-boost-db", type=float, default=0.5, help="床軌高頻透明增益 (dB)")
-    parser.add_argument("--bed-hp-hz", type=float, default=20.0, help="床軌載入時 2 階 Butterworth 低切保護截止頻率 (Hz)，0 為停用")
+    parser.add_argument("--bed-hp-hz", type=float, default=20.0, help="床軌載入時 4 階 Butterworth 低切保護截止頻率 (Hz)，0 為停用")
+    parser.add_argument("--level-mode", choices=["broadband", "canal60"], default="broadband", help="響度校準模式：broadband 或 canal60（60-1000Hz 耳道段）")
+    parser.add_argument("--skip-multiband-eq", action="store_true", help="跳過 180Hz 多頻段等化，保持原汁原味耳道比例")
     args = parser.parse_args()
 
     mix_event_tw_track(
@@ -606,6 +688,8 @@ def main() -> None:
         out_qa=Path(args.out_qa),
         bed_high_boost_db=args.bed_high_boost_db,
         bed_hp_hz=args.bed_hp_hz,
+        level_mode=args.level_mode,
+        skip_multiband_eq=args.skip_multiband_eq,
     )
 
 
