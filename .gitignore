@@ -21,6 +21,8 @@ data/
 models/
 outputs/
 demos/
+release_candidates/
+profiles/
 *_resources/
 *_Resources/
 *.vtt
