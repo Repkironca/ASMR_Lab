@@ -7,17 +7,16 @@ COLAB_BIN="${COLAB_BIN:-colab}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 SESSION="${ASMR_SESSION:-asmr-vis-batch}"
-ANCHORS_DIR="${ASMR_ANCHORS_DIR:?Set ASMR_ANCHORS_DIR}"
+ANCHORS_DIR="${ASMR_ANCHORS_DIR:-}"
 SPEC_FILE="${ASMR_SPEC_FILE:?Set ASMR_SPEC_FILE}"
 OUT_DIR="${ASMR_OUT_DIR:?Set ASMR_OUT_DIR}"
-MODEL_ID="${ASMR_VIS_MODEL_ID:-John6666/wai-nsfw-illustrious-sdxl-v140-sdxl}"
+MODEL_ID="${ASMR_VIS_MODEL_ID:-Laxhar/noobai-XL-Vpred-1.0}"
 ENV_FILE="$PROJECT_DIR/.env"
 
 if [[ -z "${HF_TOKEN:-}" && -f "$ENV_FILE" ]]; then
   HF_TOKEN="$(grep -E '^HF_TOKEN=' "$ENV_FILE" | tail -n 1 | cut -d'=' -f2- | tr -d "\r\"'" | xargs || true)"
 fi
 
-[[ -d "$ANCHORS_DIR" ]] || { echo "錯誤：找不到 anchors 目錄 $ANCHORS_DIR" >&2; exit 1; }
 [[ -f "$SPEC_FILE" ]] || { echo "錯誤：找不到 spec 檔 $SPEC_FILE" >&2; exit 1; }
 
 TMP_WORK="$(mktemp -d)"
@@ -38,7 +37,12 @@ retry_cmd() {
 }
 
 echo "[1/5] 打包參考錨點圖與批次設定..."
-tar -czf "$TMP_WORK/anchors.tar.gz" -C "$ANCHORS_DIR" .
+if [[ -n "$ANCHORS_DIR" && -d "$ANCHORS_DIR" ]]; then
+  tar -czf "$TMP_WORK/anchors.tar.gz" -C "$ANCHORS_DIR" .
+else
+  mkdir -p "$TMP_WORK/empty_anchors"
+  tar -czf "$TMP_WORK/anchors.tar.gz" -C "$TMP_WORK/empty_anchors" .
+fi
 ls -lh "$TMP_WORK/anchors.tar.gz"
 
 echo "[2/5] 申請 Colab GPU (A100 -> L4 -> T4)..."
@@ -121,7 +125,7 @@ retry_cmd 120 "$COLAB_BIN" exec -s "$SESSION" -f "$TMP_WORK/launch_vis.py" --tim
   --env "HF_TOKEN=${HF_TOKEN:-}" --env "MODEL_ID=$MODEL_ID"
 
 cf=0
-for ((i=1; i<=240; i++)); do
+for ((i=1; i<=320; i++)); do
   sleep 15
   if po="$(timeout --kill-after=15 90 "$COLAB_BIN" exec -s "$SESSION" -f "$TMP_WORK/poll_vis.py" --timeout 60 2>&1)"; then
     cf=0
@@ -133,7 +137,7 @@ for ((i=1; i<=240; i++)); do
   echo "$po" | grep -v "^STAGE_STILL_RUNNING$" || true
   if echo "$po" | grep -q "STAGE_EXITED flag_ok=True"; then break; fi
   if echo "$po" | grep -q "STAGE_EXITED flag_ok=False"; then echo "影像生成失敗" >&2; exit 1; fi
-  if (( i == 240 )); then echo "影像生成逾時" >&2; exit 1; fi
+  if (( i == 320 )); then echo "影像生成逾時" >&2; exit 1; fi
 done
 
 echo "[5/5] 打包並下載生成影像至 $OUT_DIR..."

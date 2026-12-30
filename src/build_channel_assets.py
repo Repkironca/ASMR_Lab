@@ -64,6 +64,19 @@ def _hex_to_rgb(hx: str, default: tuple[int, int, int] = (255, 220, 232)) -> tup
     return default
 
 
+def _apply_illust_finish(img: Image.Image, strength: float = 0.014, seed: int = 7) -> Image.Image:
+    """Apply subtle organic paper/film grain to remove sterile synthetic smoothness."""
+    if strength <= 0.0:
+        return img
+    arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
+    rng = np.random.default_rng(seed)
+    # Monochrome luminance grain with tiny organic spatial softness
+    h, w, _ = arr.shape
+    noise = rng.normal(0.0, strength, size=(h, w, 1)).astype(np.float32)
+    out = np.clip(arr + noise, 0.0, 1.0)
+    return Image.fromarray((out * 255.0 + 0.5).astype(np.uint8), mode="RGB")
+
+
 def cover_crop(
     img: Image.Image,
     target_size: tuple[int, int],
@@ -159,11 +172,15 @@ def composite_banner(
     x_bias: float = 0.5,
     y_bias: float = 0.5,
     text_y_offset: int = -110,
+    illust_finish: bool = False,
+    grain_strength: float = 0.014,
     display_font_path: str | None = None,
     sub_font_path: str | None = None,
 ) -> dict[str, Any]:
     """Export 2560x1440 banner with refined typography placed inside the safe zone."""
     base = cover_crop(Image.open(src_path), BANNER_SIZE, x_bias=x_bias, y_bias=y_bias)
+    if illust_finish:
+        base = _apply_illust_finish(base, grain_strength, seed=404)
     side = _auto_text_side(base) if text_side == "auto" else text_side
     accent = _hex_to_rgb(accent_hex)
 
@@ -564,7 +581,10 @@ def process_manifest(manifest_path: Path) -> None:
     subtitle = manifest.get("subtitle", "NO TALKING ASMR")
     report: list[dict[str, Any]] = []
 
-    for c in manifest.get("characters", []):
+    illust_finish = bool(manifest.get("illust_finish", False))
+    grain_strength = float(manifest.get("grain_strength", 0.014))
+
+    for ci, c in enumerate(manifest.get("characters", [])):
         cid = c["id"]
         cdir = out_root / cid
         raw = cdir / "raw"
@@ -574,12 +594,15 @@ def process_manifest(manifest_path: Path) -> None:
             av_src = raw / f"avatar_{k}.png"
             if av_src.exists():
                 av_cfg = c.get(f"avatar_{k}", {})
-                cover_crop(
+                av_img = cover_crop(
                     Image.open(av_src),
                     AVATAR_SIZE,
                     x_bias=float(av_cfg.get("x_bias", 0.5)),
                     y_bias=float(av_cfg.get("y_bias", 0.25 if k == 1 else 0.45)),
-                ).save(cdir / "avatars" / f"avatar_{k}.png", "PNG", optimize=True)
+                )
+                if illust_finish:
+                    av_img = _apply_illust_finish(av_img, grain_strength, seed=100 + ci * 10 + k)
+                av_img.save(cdir / "avatars" / f"avatar_{k}.png", "PNG", optimize=True)
 
             bn_src = raw / f"banner_{k}.png"
             if bn_src.exists():
@@ -594,6 +617,8 @@ def process_manifest(manifest_path: Path) -> None:
                     x_bias=float(bn_cfg.get("x_bias", 0.5)),
                     y_bias=float(bn_cfg.get("y_bias", 0.5)),
                     text_y_offset=int(bn_cfg.get("text_y_offset", -180)),
+                    illust_finish=illust_finish,
+                    grain_strength=grain_strength,
                     display_font_path=manifest.get("display_font"),
                     sub_font_path=manifest.get("sub_font"),
                 )
@@ -602,22 +627,28 @@ def process_manifest(manifest_path: Path) -> None:
             th_src = raw / f"thumb_base_{k}.png"
             if th_src.exists():
                 th_cfg = c.get(f"thumb_base_{k}", {})
-                cover_crop(
+                th_img = cover_crop(
                     Image.open(th_src),
                     VIDEO_SIZE,
                     x_bias=float(th_cfg.get("x_bias", 0.5)),
                     y_bias=float(th_cfg.get("y_bias", 0.5)),
-                ).save(cdir / "thumbnails" / f"thumb_base_{k}.png", "PNG", optimize=True)
+                )
+                if illust_finish:
+                    th_img = _apply_illust_finish(th_img, grain_strength, seed=200 + ci * 10 + k)
+                th_img.save(cdir / "thumbnails" / f"thumb_base_{k}.png", "PNG", optimize=True)
 
             bg_src = raw / f"bg_{k}.png"
             if bg_src.exists():
                 bg_cfg = c.get(f"bg_{k}", {})
-                cover_crop(
+                bg_img = cover_crop(
                     Image.open(bg_src),
                     VIDEO_SIZE,
                     x_bias=float(bg_cfg.get("x_bias", 0.5)),
                     y_bias=float(bg_cfg.get("y_bias", 0.5)),
-                ).save(cdir / "backgrounds" / f"bg_{k}.png", "PNG", optimize=True)
+                )
+                if illust_finish:
+                    bg_img = _apply_illust_finish(bg_img, grain_strength, seed=300 + ci * 10 + k)
+                bg_img.save(cdir / "backgrounds" / f"bg_{k}.png", "PNG", optimize=True)
 
     gal = generate_gallery(manifest, out_root)
     print(f"BUILT_ASSETS_OK: {len(manifest.get('characters', []))} characters -> {gal}")
