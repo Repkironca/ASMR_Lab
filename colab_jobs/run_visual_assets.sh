@@ -60,7 +60,7 @@ cat > "$TMP_WORK/setup_vis.py" << 'PYEOF'
 import os, subprocess, sys
 for d in ("/content/vis_anchors", "/content/vis_out"):
     os.makedirs(d, exist_ok=True)
-subprocess.run([sys.executable, "-m", "pip", "install", "-q", "diffusers>=0.32.0", "transformers>=4.46.0", "accelerate", "safetensors", "pillow", "huggingface_hub"], check=True)
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "diffusers>=0.34.0", "transformers>=4.46.0", "accelerate", "safetensors", "pillow", "huggingface_hub", "sentencepiece", "protobuf"], check=True)
 import diffusers, transformers, torch
 print("VIS_DEPS_OK", diffusers.__version__, transformers.__version__, torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU")
 PYEOF
